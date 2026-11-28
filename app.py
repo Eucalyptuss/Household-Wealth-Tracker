@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 
 APP_TITLE = "Household Wealth Tracker"
 CREATOR_NAME = "Eucalyptuss"
-APP_VERSION = "1.0.31"
+APP_VERSION = "1.0.32"
 BASE_DIR = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")
 TODAY = datetime.now(ET).date()
@@ -1390,7 +1390,7 @@ def build_portfolio_tables(
     summary["total_pl"] = summary["realized_pl"] + summary["unrealized_pl"]
     summary["total_return_pct"] = summary["total_pl"] / tracked_cost if tracked_cost else np.nan
     summary["dividend_inclusive_pl"] = summary["total_pl"] + summary["actual_dividends_all_time"]
-    summary["dividend_adjusted_return_pct"] = summary["dividend_inclusive_pl"] / tracked_cost if tracked_cost else np.nan
+    # Account-wide return is computed after cash and confirmed net capital are available.
     summary["unrealized_return_pct"] = summary["unrealized_pl"] / current_open_cost if current_open_cost else np.nan
     summary["realized_return_pct"] = summary["realized_pl"] / sold_cost_basis if sold_cost_basis else np.nan
     summary["actual_dividend_ytd_yield"] = summary["actual_dividends_ytd"] / tracked_cost if tracked_cost else np.nan
@@ -1929,6 +1929,158 @@ def apply_cash_summary(summary: Dict[str, float], cash_table: pd.DataFrame) -> D
     out["cash_interest_last_12m"] = safe_float(cash_table.get("Cash Interest Last 12M", pd.Series(dtype=float)).sum())
     out["estimated_annual_cash_interest"] = safe_float(cash_table.get("Estimated Annual Cash Interest", pd.Series(dtype=float)).sum())
     out["estimated_cash_yield"] = out["estimated_annual_cash_interest"] / cash_balance if cash_balance else np.nan
+    return out
+
+
+def _through_date(frame: pd.DataFrame, column: str, as_of: date) -> pd.DataFrame:
+    """Exclude scheduled future rows from current valuation without editing the CSV."""
+    if frame.empty:
+        return frame.copy()
+    dates = pd.to_datetime(frame[column], errors="coerce").dt.date
+    return frame.loc[dates.notna() & (dates <= as_of)].copy()
+
+
+def apply_simple_cumulative_return(
+    summary: Dict[str, Any], cash_events: pd.DataFrame, transactions: pd.DataFrame,
+    dividends: pd.DataFrame, accounts: pd.DataFrame, holdings: pd.DataFrame,
+    cash_table: pd.DataFrame, online_data: Dict[str, Dict[str, Any]], *,
+    ticker_subset: bool = False, ledger_errors: bool = False, as_of: Optional[date] = None,
+) -> Dict[str, Any]:
+    """Account-lifetime net-capital return, not a time-weighted or annualized return.
+
+    Use a verified net-capital snapshot at the latest INITIAL_BALANCE date, or
+    a confirmed complete funding history from inception. Never infer principal
+    from turnover, current cost basis, or an unconfirmed cash snapshot.
+    Inputs must be the same account scope and as-of date used by build_cash_table.
+    """
+    out = dict(summary)
+    out.update(cumulative_profit=np.nan, cumulative_return_pct=np.nan,
+               net_invested_capital=np.nan, cumulative_return_reason="")
+
+    def unavailable(reason: str) -> Dict[str, Any]:
+        out["cumulative_return_reason"] = reason
+        return out
+
+    if ticker_subset:
+        return unavailable("Select all tickers for account-wide return.")
+    if ledger_errors:
+        return unavailable("Resolve ledger errors or duplicate rows in Data Quality.")
+    if cash_table.empty:
+        return unavailable("No account cash data.")
+    as_of = as_of or TODAY
+    events = _through_date(cash_events, "date", as_of)
+    tx = _through_date(transactions, "transaction_date", as_of)
+    div = _through_date(dividends, "payment_date", as_of)
+    for frame, cols in ((tx, ("shares", "price", "fee")), (div, ("net_amount",))):
+        if not frame.empty and any(not np.isfinite(pd.to_numeric(frame[c], errors="coerce")).all() for c in cols):
+            return unavailable("Non-finite transaction or dividend amount.")
+    account_ids = set(cash_table["Account ID"].astype(str))
+    if cash_table["Account ID"].astype(str).duplicated().any():
+        return unavailable("Duplicate account cash rows.")
+    meta = account_lookup(accounts)
+    if any(a not in meta or str(meta[a].get("currency", "")).upper() != "USD" for a in account_ids):
+        return unavailable("All accounts must be registered and USD-denominated.")
+    active = holdings.loc[holdings["Holding Status"] == "Active"] if not holdings.empty else holdings
+    if not active.empty:
+        if not set(active["Account ID"].astype(str)).issubset(account_ids):
+            return unavailable("Missing cash data for an active account.")
+        for _, row in active.iterrows():
+            quote = online_data.get(str(row["Ticker"]), {}).get("price", {})
+            p = safe_float(row["Current Price"], np.nan)
+            mv = safe_float(row["Market Value"], np.nan)
+            shares = safe_float(row["Shares"], np.nan)
+            if (not math.isfinite(p) or p <= 0 or not math.isfinite(mv)
+                    or not math.isfinite(shares) or shares <= 0
+                    or not math.isclose(mv, p * shares, rel_tol=1e-9, abs_tol=0.01)
+                    or str(quote.get("currency", "")).upper() != "USD" or quote.get("error")):
+                return unavailable(f"Valid USD quote required: {row['Ticker']}.")
+    cash_values = pd.to_numeric(cash_table["Current Cash"], errors="coerce")
+    if not np.isfinite(cash_values).all():
+        return unavailable("Invalid current cash balance.")
+    capital_parts = []
+    for account_id in sorted(account_ids):
+        ae = events.loc[events["account_id"].astype(str) == account_id].copy()
+        at = tx.loc[tx["account_id"].astype(str) == account_id]
+        ad = div.loc[div["account_id"].astype(str) == account_id]
+        init = ae.loc[ae["event_type"] == "INITIAL_BALANCE"].sort_values("date")
+        if init.empty:
+            return unavailable(f"{account_id}: INITIAL_BALANCE required.")
+        last = init.iloc[-1]
+        baseline = pd.Timestamp(last["date"]).date()
+        if (pd.to_datetime(init["date"]).dt.date == baseline).sum() != 1:
+            return unavailable(f"{account_id}: ambiguous cash baseline.")
+        cash_row = cash_table.loc[cash_table["Account ID"].astype(str) == account_id].iloc[0]
+        if pd.isna(cash_row["Initial Balance Date"]) or pd.Timestamp(cash_row["Initial Balance Date"]).date() != baseline:
+            return unavailable(f"{account_id}: cash baseline mismatch.")
+        amount = pd.to_numeric(ae["amount"], errors="coerce")
+        if not np.isfinite(amount).all() or (amount.loc[ae["event_type"] != "ADJUSTMENT"] < 0).any():
+            return unavailable(f"{account_id}: invalid cash event amount.")
+        if not set(ae["event_type"]).issubset(CASH_EVENT_TYPES):
+            return unavailable(f"{account_id}: unsupported cash event.")
+        post = ae.loc[pd.to_datetime(ae["date"]).dt.date > baseline]
+        note = str(last.get("note", ""))
+        # A snapshot covers all activity through the end of its date.
+        # Exactly one plain decimal marker; malformed or duplicate tags fail closed.
+        tags = re.findall(r"(?i)\bNET_INVESTED_CAPITAL\s*=\s*([^;\s]+)", note)
+        complete = bool(re.search(r"(?i)\bCAPITAL_HISTORY_COMPLETE\b", note))
+        if complete and (tags or "NET_INVESTED_CAPITAL" in note.upper()):
+            return unavailable(f"{account_id}: use only one capital confirmation mode.")
+        if complete:
+            # Confirmed lifetime ledger must reproduce the cash snapshot from zero.
+            # Earlier INITIAL_BALANCE rows are snapshots, not contributions.
+            pre = ae.loc[pd.to_datetime(ae["date"]).dt.date <= baseline]
+            bt = at.loc[pd.to_datetime(at["transaction_date"]).dt.date <= baseline] if not at.empty else at
+            bd = ad.loc[pd.to_datetime(ad["payment_date"]).dt.date <= baseline] if not ad.empty else ad
+            trade_cash = 0.0
+            if not bt.empty:
+                trade_cash = math.fsum((-1 if r["transaction_type"] == "BUY" else 1) * float(r["shares"]) * float(r["price"]) - float(r["fee"]) for _, r in bt.iterrows())
+            baseline_cash = math.fsum(_cash_event_impact(r["event_type"], r["amount"]) for _, r in pre.iterrows()) + trade_cash + float(bd["net_amount"].sum())
+            if not math.isclose(baseline_cash, float(last["amount"]), rel_tol=0, abs_tol=0.02):
+                return unavailable(f"{account_id}: full-history cash does not reconcile.")
+            funding = ae
+            base_capital = 0.0
+        elif len(tags) == 1 and re.fullmatch(r"[+-]?\d+(?:\.\d{1,2})?", tags[0]):
+            base_capital = float(tags[0])
+            if not math.isfinite(base_capital):
+                return unavailable(f"{account_id}: invalid confirmed net capital.")
+            funding = post
+        else:
+            return unavailable(f"{account_id}: confirm net capital in INITIAL_BALANCE note.")
+        # Explicitly classify corrections using the existing note field, never guess.
+        capital_adjustments = []
+        for _, adjustment in funding.loc[funding["event_type"] == "ADJUSTMENT"].iterrows():
+            annotation = str(adjustment.get("note", ""))
+            is_capital = bool(re.search(r"(?i)\bCAPITAL_FLOW\b", annotation))
+            is_noncapital = bool(re.search(r"(?i)\bNON_CAPITAL_ADJUSTMENT\b", annotation))
+            if is_capital == is_noncapital:
+                return unavailable(f"{account_id}: classify ADJUSTMENT in note.")
+            if is_capital:
+                capital_adjustments.append(float(adjustment["amount"]))
+        # Prevent the usual SPAXX double entry (same payment in both ledgers).
+        interest = ae.loc[ae["event_type"] == "INTEREST"]
+        if not complete:
+            interest = interest.loc[pd.to_datetime(interest["date"]).dt.date > baseline]
+        for _, item in interest.iterrows():
+            if not ad.empty:
+                duplicate = ((pd.to_datetime(ad["payment_date"]).dt.date == pd.Timestamp(item["date"]).date())
+                             & (ad["ticker"].astype(str).str.upper() == str(item.get("cash_label", "")).upper())
+                             & np.isclose(pd.to_numeric(ad["net_amount"], errors="coerce"), float(item["amount"]), rtol=0, atol=0.005))
+                if duplicate.any():
+                    return unavailable(f"{account_id}: possible duplicate cash interest/dividend.")
+        capital_parts.append(base_capital + math.fsum(capital_adjustments) + math.fsum(_cash_event_impact(r["event_type"], r["amount"]) for _, r in funding.loc[funding["event_type"].isin(["CONTRIBUTION", "WITHDRAWAL"])].iterrows()))
+    capital = math.fsum(capital_parts)
+    current_value = math.fsum(float(v) for v in active["Market Value"]) if not active.empty else 0.0
+    value = current_value + math.fsum(float(v) for v in cash_values)
+    displayed_value = safe_float(summary.get("total_account_value"), np.nan)
+    if not math.isfinite(value) or not math.isfinite(displayed_value) or not math.isclose(value, displayed_value, rel_tol=1e-9, abs_tol=0.01):
+        return unavailable("Account valuation does not reconcile.")
+    if not math.isfinite(capital):
+        return unavailable("Invalid net invested capital.")
+    profit = value - capital
+    out.update(net_invested_capital=capital, cumulative_profit=profit)
+    if capital <= 0.005:
+        return unavailable("Net invested capital is zero/negative; return % unavailable.")
+    out["cumulative_return_pct"] = profit / capital
     return out
 
 
@@ -3680,8 +3832,13 @@ def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends
     with d2:
         render_kpi_card("Actual Dividends All-Time", fmt_currency_with_pct(summary["actual_dividends_all_time"], summary.get("actual_dividend_all_time_yield"), signed=False), "From dividends.csv", "blue")
     with d3:
-        tone = "positive" if summary["dividend_inclusive_pl"] >= 0 else "negative"
-        render_kpi_card("Total Return incl. Dividends", fmt_currency_with_pct(summary["dividend_inclusive_pl"], summary.get("dividend_adjusted_return_pct")), "Realized + unrealized + dividends", tone)
+        profit = summary.get("cumulative_profit", np.nan)
+        rate = summary.get("cumulative_return_pct", np.nan)
+        reason = summary.get("cumulative_return_reason", "")
+        tone = "neutral" if pd.isna(profit) else ("positive" if profit >= 0 else "negative")
+        value = fmt_currency_with_pct(profit, rate) if not pd.isna(rate) else ("N/A" if pd.isna(profit) else f"{fmt_currency(profit)} (N/A)")
+        help_text = html.escape(reason) if reason else f"Net capital {fmt_currency(summary.get('net_invested_capital'))} · includes cash interest"
+        render_kpi_card("Total Return incl. Dividends", value, help_text, tone)
     with d4:
         render_kpi_card("Estimated Annual Dividend", fmt_currency_with_pct(summary["estimated_annual_dividend"], summary.get("estimated_dividend_yield"), signed=False), "Estimated, not guaranteed", "blue")
 
@@ -4148,7 +4305,7 @@ def render_data_manager(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame, di
 
     st.markdown("---")
     st.markdown("### Cash Events Manager")
-    st.caption("Use INITIAL_BALANCE once per account as the current SPAXX/cash baseline. BUY/SELL and dividends after that date are reflected automatically.")
+    st.caption("Use INITIAL_BALANCE as the end-of-day cash baseline. For Total Return, add NET_INVESTED_CAPITAL=amount (confirmed lifetime net deposits through that date) or CAPITAL_HISTORY_COMPLETE (complete reconciled funding history) to its existing note. Later funding is calculated automatically.")
     st.code("date,account_id,event_type,amount,cash_label,annual_yield,note", language="text")
     cash_base = cash_clean[CASH_COLUMNS].copy() if cash_clean is not None and not cash_clean.empty else pd.DataFrame(columns=CASH_COLUMNS)
     edited_cash = st.data_editor(
@@ -4258,9 +4415,12 @@ def main() -> None:
     # Apply filters after validation. Unknown-account rows are retained but metadata becomes Unmapped.
     tx_valid = tx_clean.loc[tx_valid_mask].copy() if not tx_valid_mask.empty else pd.DataFrame(columns=TX_COLUMNS)
     div_valid = div_clean.loc[div_valid_mask].copy() if not div_valid_mask.empty else pd.DataFrame(columns=DIV_COLUMNS)
+    tx_valid = _through_date(tx_valid, "transaction_date", TODAY)
+    div_valid = _through_date(div_valid, "payment_date", TODAY)
     filtered_tx = filter_frame_by_controls(tx_valid, controls)
     filtered_div = filtered_dividends(div_valid, controls)
     cash_valid = cash_clean.loc[cash_valid_mask].copy() if not cash_valid_mask.empty else pd.DataFrame(columns=CASH_COLUMNS)
+    cash_valid = _through_date(cash_valid, "date", TODAY)
     cash_controls = dict(controls)
     cash_controls["tickers"] = []
     filtered_tx_for_cash = filter_frame_by_controls(tx_valid, cash_controls)
@@ -4306,6 +4466,22 @@ def main() -> None:
     tx_detail, realized_df, holdings, dividend_analysis, summary = build_portfolio_tables(filtered_tx, filtered_div, filtered_accounts, online_data, controls["dividend_mode"])
     cash_table = build_cash_table(filtered_cash, filtered_tx_for_cash, filtered_div_for_cash, filtered_accounts, holdings)
     summary = apply_cash_summary(summary, cash_table)
+    # Ticker-filtered holdings and whole-account cash cannot form an account return.
+    full_tickers = set(filtered_tx_for_cash["ticker"].astype(str)) | set(filtered_div_for_cash["ticker"].astype(str))
+    shown_tickers = set(filtered_tx["ticker"].astype(str)) | set(filtered_div["ticker"].astype(str))
+    # Default sidebar selects every transaction ticker; dividends-only tickers must
+    # also be included for the full-account calculation, not treated as a subset.
+    tx_tickers = set(tx_clean["ticker"].dropna().astype(str))
+    selected_tickers = set(controls.get("tickers") or [])
+    ticker_subset = bool(selected_tickers and not tx_tickers.issubset(selected_tickers) and full_tickers != shown_tickers)
+    ledger_errors = any(q is not None and not q.empty and (
+        q["Severity"].astype(str).str.lower().eq("error") | q["Column"].astype(str).str.lower().str.contains("duplicate", regex=False)
+    ).any() for q in (account_quality, tx_quality, div_quality, cash_quality))
+    summary = apply_simple_cumulative_return(
+        summary, filtered_cash, filtered_tx_for_cash, filtered_div_for_cash,
+        filtered_accounts, holdings, cash_table, online_data,
+        ticker_subset=ticker_subset, ledger_errors=ledger_errors,
+    )
     upcoming = build_upcoming_dividends(holdings, dividend_analysis, days=90)
 
     quality_frames = [q for q in [account_quality, tx_quality, div_quality, cash_quality, online_quality, alert_quality] if q is not None and not q.empty]
