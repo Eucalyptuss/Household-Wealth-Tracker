@@ -2,10 +2,9 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import math
-import os
 
 import pandas as pd
-import requests
+from overnight_feed import alpaca_latest_batch, midpoint
 
 ET = ZoneInfo("America/New_York")
 SESSIONS = ("PRE", "REGULAR", "AFTER", "OVERNIGHT")
@@ -54,34 +53,7 @@ def window_key(when, session):
     return day
 
 
-def alpaca_overnight(ticker, settings=None):
-    """Read-only latest trade; free overnight feed is indicative/delayed."""
-    settings = settings or {}
-    key = settings.get("APCA_API_KEY_ID") or os.getenv("APCA_API_KEY_ID")
-    secret = settings.get("APCA_API_SECRET_KEY") or os.getenv("APCA_API_SECRET_KEY")
-    feed = settings.get("HWT_ALPACA_OVERNIGHT_FEED") or os.getenv("HWT_ALPACA_OVERNIGHT_FEED", "overnight")
-    if not key or not secret:
-        return None, "Overnight provider not configured"
-    if feed not in ("boats", "overnight"):
-        return None, "Invalid overnight feed configuration"
-    try:
-        response = requests.get(
-            "https://data.alpaca.markets/v2/stocks/trades/latest",
-            params={"symbols": ticker, "feed": feed, "currency": "USD"},
-            headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
-            timeout=8, allow_redirects=False,
-        )
-        if response.status_code != 200:
-            return None, f"Alpaca overnight unavailable (HTTP {response.status_code})"
-        trade = response.json().get("trades", {}).get(ticker) or {}
-        return {"price": trade.get("p"), "time": trade.get("t"),
-                "source": "Alpaca BOATS" if feed == "boats" else "Alpaca overnight (15m delayed/indicative)",
-                "max_age": 20 if feed == "boats" else 35}, ""
-    except Exception:
-        return None, "Alpaca overnight request failed"
-
-
-def fetch_session_quote(ticker, ticker_obj, now=None, settings=None):
+def fetch_session_quote(ticker, ticker_obj, now=None, settings=None, overnight_data=None):
     """Latest observed quote plus provenance, with no fabricated extended price.
 
     Yahoo timestamps and ET windows must agree; old/closed/fallback quotes can
@@ -143,7 +115,7 @@ def fetch_session_quote(ticker, ticker_obj, now=None, settings=None):
         regular_ends.setdefault(now.date(), 780)
     expected = session_at(now, regular_ends.get(now.date(), 960)) if us_equity else "REGULAR"
 
-    def admit(session, price, stamp, source, max_age=25):
+    def admit(session, price, stamp, source, max_age=25, kind="TRADE_OR_BAR", **extra):
         p, t = positive(price), quote_time(stamp)
         if p is None or t is None or t > (now if fixed_now else datetime.now(ET)):
             return
@@ -162,14 +134,21 @@ def fetch_session_quote(ticker, ticker_obj, now=None, settings=None):
                 regular_closes[t.date()] = {"price": p, "time": t}
         prior = snapshots.get(session)
         if prior is None or t > prior["time"]:
-            snapshots[session] = {"price": p, "time": t, "source": source, "max_age": max_age}
+            snapshots[session] = {"price": p, "time": t, "source": source, "max_age": max_age, "kind": kind, **extra}
 
     def admit_fields():
         # A price and its timestamp must come from the same provider payload.
         for fields in (info, metadata):
             for session, prefix in (("REGULAR", "regularMarket"), ("PRE", "preMarket"),
                                     ("AFTER", "postMarket"), ("OVERNIGHT", "overnightMarket")):
-                admit(session, fields.get(prefix + "Price"), fields.get(prefix + "Time"), "Yahoo Finance")
+                admit(session, fields.get(prefix + "Price"), fields.get(prefix + "Time"), "Yahoo Finance",
+                      5 if session == "OVERNIGHT" else 25)
+            # Yahoo has been observed to reuse postMarket* for night prices.
+            # State alone never proves a night quote; admit checks the timestamp.
+            if str(fields.get("marketState", "")).upper() in ("PREPRE", "POSTPOST"):
+                for prefix in ("postMarket", "extendedMarket"):
+                    admit("OVERNIGHT", fields.get(prefix + "Price"), fields.get(prefix + "Time"),
+                          "Yahoo Finance (night alias)", 5)
 
     admit_fields()
 
@@ -198,18 +177,47 @@ def fetch_session_quote(ticker, ticker_obj, now=None, settings=None):
                     session = session_at(t, regular_ends.get(t.date(), 960))
                     if session in ("PRE", "REGULAR", "AFTER"):
                         admit(session, p, t, "Yahoo 1m bar (start time)")
+                    elif session == "OVERNIGHT" and "Volume" in hist and positive(hist.loc[stamp, "Volume"]) is not None:
+                        admit(session, p, t, "Yahoo 1m overnight bar (start time)", 5)
         except Exception:
             pass
     # Refresh calendar-dependent quote classification after chart metadata arrives.
     admit_fields()
     expected = session_at(now, regular_ends.get(now.date(), 960)) if us_equity else "REGULAR"
     note = ""
+    night_details = {}
     if us_equity and expected == "OVERNIGHT" and not fresh("OVERNIGHT"):
-        trade, note = alpaca_overnight(ticker, settings)
+        # The dashboard supplies one batch for all symbols; direct callers can
+        # still use the same endpoint for a single symbol.
+        data = overnight_data if overnight_data is not None else alpaca_latest_batch([ticker], settings).get(ticker, {})
         if not fixed_now:
             now = datetime.now(ET)
-        if trade:
-            admit("OVERNIGHT", trade["price"], trade["time"], trade["source"], trade["max_age"])
+        feed = data.get("feed", "overnight")
+        note = data.get("note", "")
+        raw_quote, raw_trade = data.get("quote", {}), data.get("trade", {})
+        def recent_night(stamp, minutes):
+            t = quote_time(stamp)
+            return bool(t and session_at(t) == "OVERNIGHT" and window_key(t, "OVERNIGHT") == window_key(now, "OVERNIGHT")
+                        and timedelta(0) <= now - t <= timedelta(minutes=minutes))
+        mid = midpoint(raw_quote)
+        valid_mid = bool(mid and recent_night(raw_quote.get("t"), 5))
+        trade_price = positive(raw_trade.get("p"))
+        valid_trade = bool(trade_price and recent_night(raw_trade.get("t"), 5 if feed == "boats" else 35))
+        if valid_mid:
+            night_details.update(mid, bid_ask_time=quote_time(raw_quote.get("t")))
+        if valid_trade:
+            night_details.update(last_trade_price=trade_price, last_trade_time=quote_time(raw_trade.get("t")),
+                                 last_trade_kind="BOATS_TRADE" if feed == "boats" else "DELAYED_INDICATIVE_TRADE")
+        # Prefer a recent actual BOATS trade; free indicative midpoint is an
+        # estimated mark only and outranks the 15-minute delayed indicative trade.
+        if feed == "boats" and valid_trade:
+            admit("OVERNIGHT", trade_price, raw_trade["t"], "Alpaca BOATS", 5, "BOATS_TRADE")
+        elif valid_mid:
+            admit("OVERNIGHT", mid["price"], raw_quote["t"], "Alpaca " + feed + " bid/ask midpoint", 5, "INDICATIVE_MIDPOINT")
+        elif valid_trade:
+            admit("OVERNIGHT", trade_price, raw_trade["t"], "Alpaca overnight (15m delayed/indicative)", 35, "DELAYED_INDICATIVE_TRADE")
+        else:
+            note = "; ".join(filter(None, (note, "No valid recent Yahoo night price or Alpaca quote/trade")))
     expected = session_at(now, regular_ends.get(now.date(), 960)) if us_equity else "REGULAR"
     selected = expected if fresh(expected) else max(snapshots, key=lambda s: snapshots[s]["time"], default="")
     q = snapshots.get(selected, {})
@@ -230,9 +238,13 @@ def fetch_session_quote(ticker, ticker_obj, now=None, settings=None):
                 pass
         if price is not None:
             selected, q = "REGULAR", {"price": price, "source": "Yahoo regular fallback"}
-    eligible = bool(us_equity and selected == expected and fresh(expected) and currency == "USD")
-    if eligible:
-        note = ""
+    current_session = bool(us_equity and selected == expected and fresh(expected) and currency == "USD")
+    kind = q.get("kind", "FALLBACK" if price is not None else "UNAVAILABLE")
+    estimated = kind in ("INDICATIVE_MIDPOINT", "DELAYED_INDICATIVE_TRADE")
+    eligible = current_session and not estimated
+    if current_session:
+        note = "Indicative midpoint; valuation estimate only; alerts blocked" if kind == "INDICATIVE_MIDPOINT" else (
+            "15-minute delayed indicative trade; alerts blocked" if kind == "DELAYED_INDICATIVE_TRADE" else "")
     else:
         note = note or ("No fresh quote for nominal session; last observation only" if price is not None else "No price returned")
     previous = positive(info.get("regularMarketPreviousClose"))
@@ -262,12 +274,17 @@ def fetch_session_quote(ticker, ticker_obj, now=None, settings=None):
     for s, v in snapshots.items():
         base = reference(s, v)
         session_rows[s] = {"price": v["price"], "time": display_time(v["time"]), "source": v["source"],
-                           "change_pct": v["price"] / base - 1 if base else None}
+                           "change_pct": v["price"] / base - 1 if base else None, "kind": v.get("kind", "TRADE_OR_BAR")}
+    for field in ("bid_ask_time", "last_trade_time"):
+        if field in night_details:
+            night_details[field] = display_time(night_details[field])
+    age = (now - q["time"]).total_seconds() if q.get("time") else None
     return {"ticker": ticker, "price": price, "currency": currency or "UNKNOWN",
             "as_of": display_time(now), "quote_time": display_time(q.get("time")),
             "session": selected or "UNAVAILABLE", "expected_session": expected,
             "source": q.get("source", ""), "alert_eligible": eligible,
-            "status": "Session quote (may be delayed)" if eligible else "Last observation / unavailable",
+            "status": ("Indicative midpoint (estimate)" if kind == "INDICATIVE_MIDPOINT" else "Delayed indicative trade" if kind == "DELAYED_INDICATIVE_TRADE" else "Session quote (may be delayed)") if current_session else "Last observation / unavailable",
+            "fresh_session": current_session, "price_kind": kind, "quote_age_seconds": age, "night_details": night_details,
             "session_note": note, "reference_price": ref, "change": delta,
             "change_pct": delta / ref if delta is not None else None,
             "sessions": session_rows,
