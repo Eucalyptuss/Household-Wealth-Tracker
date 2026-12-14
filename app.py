@@ -18,6 +18,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
+from market_sessions import fetch_session_quote
 try:
     from streamlit_autorefresh import st_autorefresh
 except Exception:
@@ -30,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 APP_TITLE = "Household Wealth Tracker"
 CREATOR_NAME = "Eucalyptuss"
-APP_VERSION = "1.0.32"
+APP_VERSION = "1.0.33"
 BASE_DIR = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")
 TODAY = datetime.now(ET).date()
@@ -961,7 +962,7 @@ def evaluate_price_alerts(
         except (TypeError, ValueError):
             price = float("nan")
         currency = str(quote.get("currency", "USD") or "USD").upper()
-        good_price = math.isfinite(price) and price > 0 and currency == "USD"
+        good_price = math.isfinite(price) and price > 0 and currency == "USD" and bool(quote.get("alert_eligible", True)) and not quote.get("error")
         status = "Disabled" if not enabled else "Price unavailable"
         if enabled and good_price:
             reached = price >= target if direction == "ABOVE" else price <= target
@@ -972,6 +973,7 @@ def evaluate_price_alerts(
                     "Ticker": ticker, "Direction": direction,
                     "Target Price": target, "Current Price": price,
                     "Triggered At": stamp, "Alert ID": str(rule["alert_id"]),
+                    "Quote Session": str(quote.get("session", "")), "Quote Time (ET)": str(quote.get("quote_time", "")),
                     "Note": str(rule["note"]),
                 })
             elif reached:
@@ -992,9 +994,12 @@ def evaluate_price_alerts(
             "Note": str(rule["note"]),
             "Rule Key": key,
             # as_of identifies when yfinance lookup ran, not the actual exchange trade time.
-            "Price Fetched At": str(quote.get("as_of", "") or "") if good_price else "",
+            "Price Fetched At": str(quote.get("as_of", "") or "") if enabled else "",
+            "Quote Session": str(quote.get("session", "") or ""),
+            "Quote Time (ET)": str(quote.get("quote_time", "") or ""),
+            "Quote Source": str(quote.get("source", "") or ""),
             "Last Triggered": str(old.get("last_triggered_at", "") or ""),
-            "Error": (str(quote.get("error", "")) if enabled else "") or ("No valid USD quote" if enabled and not good_price else ""),
+            "Error": (str(quote.get("error", "")) if enabled else "") or (str(quote.get("session_note") or "No valid USD quote") if enabled and not good_price else ""),
         })
     return pd.DataFrame(rows), next_state, triggers
 
@@ -1024,41 +1029,20 @@ class PriceResult:
     error: Optional[str] = None
 
 
-@st.cache_data(ttl=15 * 60, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def fetch_current_price(ticker: str) -> Dict[str, Any]:
-    result = PriceResult(ticker=ticker, price=None, currency="USD", as_of=now_et_str(), error=None)
+    settings = {}
     try:
-        ticker_obj = yf.Ticker(ticker)
-        try:
-            fast_info = ticker_obj.fast_info
-            for key in ["last_price", "regular_market_price", "previous_close", "lastPrice"]:
-                value = None
-                try:
-                    value = fast_info.get(key) if hasattr(fast_info, "get") else getattr(fast_info, key, None)
-                except Exception:
-                    value = None
-                if value is not None and not pd.isna(value) and float(value) > 0:
-                    result.price = float(value)
-                    break
-            try:
-                currency = fast_info.get("currency") if hasattr(fast_info, "get") else getattr(fast_info, "currency", None)
-                if currency:
-                    result.currency = str(currency)
-            except Exception:
-                pass
-        except Exception:
-            pass
-        if result.price is None:
-            hist = ticker_obj.history(period="5d", auto_adjust=False)
-            if hist is not None and not hist.empty and "Close" in hist.columns:
-                close = hist["Close"].dropna()
-                if not close.empty and float(close.iloc[-1]) > 0:
-                    result.price = float(close.iloc[-1])
-        if result.price is None:
-            result.error = "No current price returned by yfinance."
-    except Exception as exc:
-        result.error = f"Current price lookup failed: {exc}"
-    return result.__dict__
+        for key in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY", "HWT_ALPACA_OVERNIGHT_FEED"):
+            settings[key] = st.secrets.get(key)
+    except Exception:
+        pass  # Environment variables are also supported; never expose secrets.
+    try:
+        return fetch_session_quote(ticker, yf.Ticker(ticker), settings=settings)
+    except Exception:
+        return {"ticker": ticker, "price": None, "currency": "UNKNOWN", "as_of": now_et_str(),
+                "session": "UNAVAILABLE", "alert_eligible": False, "status": "Unavailable",
+                "error": "Session quote lookup failed", "session_note": "Session quote lookup failed"}
 
 
 @st.cache_data(ttl=60 * 60, show_spinner=False)
@@ -3169,7 +3153,7 @@ def render_source_footer(last_refresh: str) -> None:
             <b>Alert Source:</b> {html.escape(str(st.session_state.get('price_alerts_source', 'unknown')))} &nbsp; | &nbsp;
             <b>Accounts Source:</b> {st.session_state.get('accounts_source', 'unknown')}<br>
             <b>Last Online Refresh:</b> {last_refresh} &nbsp; | &nbsp;
-            <b>Price Source:</b> yfinance &nbsp; | &nbsp;
+            <b>Price Source:</b> Yahoo Finance / optional Alpaca overnight &nbsp; | &nbsp;
             <b>Dividend Forecast:</b> yfinance historical dividends + estimated pattern &nbsp; | &nbsp;
             <b>Code Version:</b> {APP_VERSION}
         </div>
@@ -3212,7 +3196,7 @@ def _semantic_class(value: Any, column_name: str) -> str:
                 return "hwt-blue"
             return ""
 
-    if any(k in low for k in ["p/l", "return", "drawdown", "difference"]):
+    if any(k in low for k in ["p/l", "return", "drawdown", "difference", "change"]):
         try:
             numeric = float(value)
             if numeric > 0:
@@ -3367,7 +3351,7 @@ def render_sidebar(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame) -> Dict
     auto_refresh_enabled = st.sidebar.checkbox(
         "Auto Refresh Online Data",
         value=False,
-        help="Automatically clear cached online market data and rerun the dashboard at the selected interval.",
+        help="Automatically refresh session quotes at the selected interval; historical prices and dividends retain their existing cache TTLs.",
     )
     auto_refresh_seconds = st.sidebar.number_input(
         "Auto refresh interval (seconds)",
@@ -3378,6 +3362,8 @@ def render_sidebar(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame) -> Dict
         disabled=not auto_refresh_enabled,
         help="Default is 60 seconds. Auto refresh is disabled on first load.",
     )
+    if not auto_refresh_enabled:
+        st.session_state["_last_online_autorefresh_count"] = -1
     if auto_refresh_enabled:
         if st_autorefresh is None:
             st.sidebar.warning("Install streamlit-autorefresh to enable automatic refresh.")
@@ -3392,7 +3378,7 @@ def render_sidebar(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame) -> Dict
                 st.session_state["_last_online_autorefresh_count"] = refresh_count
                 # Refresh at activation (count=0), too. Otherwise old cached
                 # prices may trigger alerts before the first timed poll.
-                st.cache_data.clear()
+                fetch_current_price.clear()
                 st.session_state.last_online_refresh = now_et_str()
 
     with st.sidebar.expander("Target Price Alerts (CSV)", expanded=False):
@@ -3614,7 +3600,7 @@ def build_price_alert_display_table(
     columns = [
         "Ticker", "Status", "Direction", "Current Price", "Target Price",
         "Gap ($)", "Gap (%)", "Move Needed (%)", "Move Direction",
-        "Last Checked", "Price Fetched At", "Last Triggered",
+        "Last Checked", "Price Fetched At", "Last Triggered", "Quote Session", "Quote Time (ET)", "Quote Source",
         "Alert ID", "Note", "Error", "Rule Key", "Sort Rank", "Sort Distance",
     ]
     if rules is None or rules.empty:
@@ -3681,6 +3667,9 @@ def build_price_alert_display_table(
             "Move Direction": condition,
             "Last Checked": str(prior.get("Last Checked", "Not checked") or "Not checked") if enabled else "—",
             "Price Fetched At": str(prior.get("Price Fetched At", "") or ""),
+            "Quote Session": str(prior.get("Quote Session", "") or ""),
+            "Quote Time (ET)": str(prior.get("Quote Time (ET)", "") or ""),
+            "Quote Source": str(prior.get("Quote Source", "") or ""),
             "Last Triggered": str(prior.get("Last Triggered", "") or ""),
             "Alert ID": str(rule["alert_id"]),
             "Note": str(rule.get("note", "")),
@@ -3700,7 +3689,8 @@ def price_alerts_table_html(display: pd.DataFrame) -> str:
     head = (
         ("Ticker", "Monitored ticker"),
         ("Status", "Current alert monitoring status"),
-        ("Current", "Last valid USD quote from the most recent monitoring run"),
+        ("Current", "Valid session USD quote from the most recent monitoring run"),
+        ("Session", "Session of the quote, not the scheduled session"),
         ("Target", "Alert trigger price in USD"),
         ("Gap ($)", "Current price minus target price (USD)"),
         ("Gap (%)", "(Current price / target price - 1) × 100"),
@@ -3726,6 +3716,8 @@ def price_alerts_table_html(display: pd.DataFrame) -> str:
         tooltip = " | ".join(part for part in [
             status, f"Alert: {row['Alert ID']}",
             f"Price fetched: {row['Price Fetched At']}" if row['Price Fetched At'] else "",
+            f"Quote time: {row['Quote Time (ET)']}" if row['Quote Time (ET)'] else "",
+            f"Source: {row['Quote Source']}" if row['Quote Source'] else "",
             f"Last triggered: {row['Last Triggered']}" if row['Last Triggered'] else "",
             f"Error: {row['Error']}" if row['Error'] else "",
         ] if part)
@@ -3754,6 +3746,7 @@ def price_alerts_table_html(display: pd.DataFrame) -> str:
             (html.escape(str(row['Ticker'])), "hwt-alert-ticker"),
             (f"<span class='hwt-alert-badge hwt-alert-{tone}' title='{escaped_tooltip}'>{html.escape(status)}</span>", ""),
             (html.escape(format_money(row["Current Price"])), "hwt-alert-num hwt-alert-bold"),
+            (f"<span title='{html.escape(str(row['Quote Time (ET)']) + ' | ' + str(row['Quote Source']), quote=True)}'>{html.escape(str(row['Quote Session'] or '—'))}</span>", "hwt-alert-muted"),
             (html.escape(format_money(row["Target Price"])), "hwt-alert-num"),
             (html.escape(format_money(row["Gap ($)"], signed=True)), "hwt-alert-num"),
             (html.escape(format_percent(row["Gap (%)"], signed=True)), "hwt-alert-num"),
@@ -3797,7 +3790,7 @@ def render_target_alerts_overview() -> None:
             st.metric("Unchecked / No quote", int((display["Sort Rank"] == 3).sum()) if enabled else "—")
         st.markdown(price_alerts_table_html(display), unsafe_allow_html=True)
         st.caption("Gap (%) = (current − target) / target; signed values show which side of the target the last price is on. To trigger = % move still needed from current price; ↑ rise or ↓ fall. 'Near' means ≤2% away (not an early alert).")
-        st.caption("Quotes may be delayed or reflect the last close. Last check is the app's check time, not the exchange trade timestamp. Scroll the table horizontally on small screens; hover a status badge for error/trigger details.")
+        st.caption("Only recent matching-session USD observations can trigger/rearm alerts; quotes may be delayed. Last check is the app's check time; hover Session for quote time and source. Scroll the table horizontally on small screens; hover a status badge for error/trigger details.")
         st.download_button("Download watchlist status CSV", data=to_csv_bytes(display.drop(columns=["Rule Key", "Sort Rank", "Sort Distance"])), file_name="price_alert_status.csv", mime="text/csv", key="download_price_alert_status")
         if events:
             st.caption("Recent alert triggers (latest 20 events first)")
@@ -3810,7 +3803,37 @@ def render_target_alerts_overview() -> None:
 # ============================================================
 
 
-def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends: pd.DataFrame, upcoming: pd.DataFrame, summary: Dict[str, float], concentration_threshold: float, cash_table: pd.DataFrame) -> None:
+def render_market_session_quotes(quotes: Dict[str, Dict[str, Any]], active_tickers: Iterable[str]) -> None:
+    """Display selected valuation quotes and individual observed session prices."""
+    if not quotes:
+        return
+    st.markdown("### Market Session Prices")
+    st.caption("ET · Auto-select recent session observations; Change = vs preceding regular close (regular: previous close). Session columns show latest observed prices, which can have different dates. Quotes may be delayed; nominal hours do not confirm an open venue.")
+    active = set(active_tickers)
+    rows = []
+    fallback, missing = [], []
+    for ticker, q in sorted(quotes.items()):
+        if ticker in active and q.get("price") is None:
+            missing.append(ticker)
+        elif ticker in active and not q.get("alert_eligible"):
+            fallback.append(ticker)
+        def snapshot(name):
+            v = q.get("sessions", {}).get(name, {})
+            return f"{fmt_currency(v.get('price'))} ({fmt_pct(v.get('change_pct'))}) · {v.get('time', '')}" if v.get("price") is not None else "N/A"
+        rows.append({"Ticker": ticker, "Session": q.get("session", "UNAVAILABLE"),
+                     "Current Price": q.get("price"), "Change ($)": q.get("change"), "Change (%)": q.get("change_pct"), "Reference Price": q.get("reference_price"),
+                     "Quote time (ET)": q.get("quote_time") or "N/A", "Source": q.get("source") or "N/A",
+                     "Status": q.get("status", "Unavailable"), "Expected": q.get("expected_session", ""),
+                     "Pre": snapshot("PRE"), "Regular": snapshot("REGULAR"), "After": snapshot("AFTER"), "Night": snapshot("OVERNIGHT"),
+                     "Detail": q.get("session_note", "")})
+    if missing:
+        st.error("Missing holdings prices; portfolio valuation and P/L are incomplete: " + ", ".join(missing))
+    if fallback:
+        st.warning("Valuation uses last observed prices (not a fresh session quote): " + ", ".join(fallback))
+    render_semantic_table(pd.DataFrame(rows), {"Current Price": fmt_currency, "Change ($)": fmt_currency, "Change (%)": fmt_pct, "Reference Price": fmt_currency}, height=420)
+
+
+def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends: pd.DataFrame, upcoming: pd.DataFrame, summary: Dict[str, float], concentration_threshold: float, cash_table: pd.DataFrame, market_quotes: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
     render_version_banner()
     render_target_alerts_overview()
     st.subheader("Portfolio Summary")
@@ -3852,6 +3875,9 @@ def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends
         render_kpi_card("Cash Weight", fmt_pct(summary.get("cash_weight_pct"), signed=False), "Cash / total account value", "blue")
     with e4:
         render_kpi_card("Est. Annual Cash Interest", fmt_currency_with_pct(summary.get("estimated_annual_cash_interest", 0.0), summary.get("estimated_cash_yield"), signed=False), "Cash balance × annual yield", "blue")
+
+    active_tickers = holdings.loc[holdings["Holding Status"] == "Active", "Ticker"].unique() if not holdings.empty else []
+    render_market_session_quotes(market_quotes or {}, active_tickers)
 
     tax_perf = tax_bucket_performance_table(holdings, cash_table)
     tax_account_perf = tax_bucket_account_performance_table(holdings, cash_table)
@@ -4080,6 +4106,8 @@ def render_price_tab(transactions: pd.DataFrame, holdings: pd.DataFrame, online_
         st.info("No tickers available.")
         return
     selected = st.selectbox("Selected Ticker", tickers)
+    render_market_session_quotes({selected: online_data.get(selected, {}).get("price", {})}, [])
+    st.caption("Historical trend below uses daily regular-session closes; live session observations are shown above.")
     st.plotly_chart(make_price_chart(selected, online_data, transactions, holdings), use_container_width=True, key="price_selected_chart")
     st.plotly_chart(make_normalized_chart(tickers, online_data, benchmark), use_container_width=True, key="price_normalized_chart")
     st.plotly_chart(make_drawdown_chart(tickers, online_data), use_container_width=True, key="price_drawdown_chart")
@@ -4446,6 +4474,7 @@ def main() -> None:
     rules, alert_quality = normalize_price_alerts(st.session_state.price_alerts_df)
     st.session_state._price_alert_rules = rules
     st.session_state._price_alert_monitor_enabled = bool(controls["auto_refresh_running"])
+    alert_quotes = {}
     if controls["auto_refresh_running"] and not rules.empty:
         alert_quotes = collect_alert_quotes(rules, online_data)
         statuses, latches, new_events = evaluate_price_alerts(
@@ -4482,6 +4511,9 @@ def main() -> None:
         filtered_accounts, holdings, cash_table, online_data,
         ticker_subset=ticker_subset, ledger_errors=ledger_errors,
     )
+    active_tickers = set(holdings.loc[holdings["Holding Status"] == "Active", "Ticker"]) if not holdings.empty else set()
+    market_quotes = {t: online_data[t]["price"] for t in active_tickers if t in online_data}
+    market_quotes.update(alert_quotes)
     upcoming = build_upcoming_dividends(holdings, dividend_analysis, days=90)
 
     quality_frames = [q for q in [account_quality, tx_quality, div_quality, cash_quality, online_quality, alert_quality] if q is not None and not q.empty]
@@ -4491,7 +4523,7 @@ def main() -> None:
 
     tabs = st.tabs(["Overview", "Accounts", "Holdings", "Realized P/L", "Dividend", "Price Trend", "Data Manager"])
     with tabs[0]:
-        render_overview(holdings, realized_df, filtered_div, upcoming, summary, controls["concentration_threshold"], cash_table)
+        render_overview(holdings, realized_df, filtered_div, upcoming, summary, controls["concentration_threshold"], cash_table, market_quotes)
     with tabs[1]:
         render_accounts_tab(holdings, filtered_accounts, filtered_div)
     with tabs[2]:
