@@ -18,7 +18,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
-from market_sessions import fetch_session_quote
+from market_sessions import fetch_session_quote, session_at
+from overnight_feed import alpaca_latest_batch
 try:
     from streamlit_autorefresh import st_autorefresh
 except Exception:
@@ -31,7 +32,7 @@ from zoneinfo import ZoneInfo
 
 APP_TITLE = "Household Wealth Tracker"
 CREATOR_NAME = "Eucalyptuss"
-APP_VERSION = "1.0.33"
+APP_VERSION = "1.0.34"
 BASE_DIR = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")
 TODAY = datetime.now(ET).date()
@@ -1004,14 +1005,14 @@ def evaluate_price_alerts(
     return pd.DataFrame(rows), next_state, triggers
 
 
-def collect_alert_quotes(rules: pd.DataFrame, online_data: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def collect_alert_quotes(rules: pd.DataFrame, online_data: Dict[str, Dict[str, Any]], overnight_batch=None) -> Dict[str, Dict[str, Any]]:
     """Reuse holdings quotes when possible; alert-only tickers need price lookups only."""
     quotes: Dict[str, Dict[str, Any]] = {}
     if rules is None or rules.empty:
         return quotes
     for ticker in rules.loc[rules["enabled"], "ticker"].unique():
         saved = online_data.get(ticker, {}).get("price")
-        quotes[ticker] = saved if isinstance(saved, dict) else fetch_current_price(ticker)
+        quotes[ticker] = saved if isinstance(saved, dict) else (fetch_current_price(ticker, overnight_batch.get(ticker)) if overnight_batch is not None else fetch_current_price(ticker))
     return quotes
 
 
@@ -1029,16 +1030,25 @@ class PriceResult:
     error: Optional[str] = None
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_current_price(ticker: str) -> Dict[str, Any]:
+def market_data_settings():
     settings = {}
     try:
         for key in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY", "HWT_ALPACA_OVERNIGHT_FEED"):
             settings[key] = st.secrets.get(key)
     except Exception:
         pass  # Environment variables are also supported; never expose secrets.
+    return settings
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_overnight_batch(tickers: tuple):
+    return alpaca_latest_batch(tickers, market_data_settings())
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_current_price(ticker: str, overnight_data=None) -> Dict[str, Any]:
     try:
-        return fetch_session_quote(ticker, yf.Ticker(ticker), settings=settings)
+        return fetch_session_quote(ticker, yf.Ticker(ticker), settings=market_data_settings(), overnight_data=overnight_data)
     except Exception:
         return {"ticker": ticker, "price": None, "currency": "UNKNOWN", "as_of": now_et_str(),
                 "session": "UNAVAILABLE", "alert_eligible": False, "status": "Unavailable",
@@ -1079,14 +1089,14 @@ def fetch_dividend_history(ticker: str) -> Dict[str, Any]:
         return {"ticker": ticker, "dividends": pd.DataFrame(columns=["Date", "Dividend"]), "error": f"Dividend lookup failed: {exc}", "info": None}
 
 
-def fetch_all_online_data(tickers: List[str], period: str, benchmark: str) -> Tuple[Dict[str, Dict[str, Any]], pd.DataFrame]:
+def fetch_all_online_data(tickers: List[str], period: str, benchmark: str, overnight_batch=None) -> Tuple[Dict[str, Dict[str, Any]], pd.DataFrame]:
     online: Dict[str, Dict[str, Any]] = {}
     quality: List[Dict[str, Any]] = []
     tickers_to_fetch = sorted({t for t in tickers if str(t).strip()})
     if benchmark and benchmark != "None":
         tickers_to_fetch = sorted(set(tickers_to_fetch + [benchmark]))
     for ticker in tickers_to_fetch:
-        price = fetch_current_price(ticker)
+        price = fetch_current_price(ticker, overnight_batch.get(ticker)) if overnight_batch is not None else fetch_current_price(ticker)
         history = fetch_price_history(ticker, period)
         dividends = fetch_dividend_history(ticker)
         online[ticker] = {"price": price, "history": history, "dividends": dividends}
@@ -3379,6 +3389,7 @@ def render_sidebar(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame) -> Dict
                 # Refresh at activation (count=0), too. Otherwise old cached
                 # prices may trigger alerts before the first timed poll.
                 fetch_current_price.clear()
+                fetch_overnight_batch.clear()
                 st.session_state.last_online_refresh = now_et_str()
 
     with st.sidebar.expander("Target Price Alerts (CSV)", expanded=False):
@@ -3790,7 +3801,7 @@ def render_target_alerts_overview() -> None:
             st.metric("Unchecked / No quote", int((display["Sort Rank"] == 3).sum()) if enabled else "—")
         st.markdown(price_alerts_table_html(display), unsafe_allow_html=True)
         st.caption("Gap (%) = (current − target) / target; signed values show which side of the target the last price is on. To trigger = % move still needed from current price; ↑ rise or ↓ fall. 'Near' means ≤2% away (not an early alert).")
-        st.caption("Only recent matching-session USD observations can trigger/rearm alerts; quotes may be delayed. Last check is the app's check time; hover Session for quote time and source. Scroll the table horizontally on small screens; hover a status badge for error/trigger details.")
+        st.caption("Only recent matching-session USD trade/bar observations can trigger/rearm alerts; indicative midpoint and delayed indicative trades are excluded. Quotes may be delayed. Last check is the app's check time; hover Session for quote time and source. Scroll the table horizontally on small screens; hover a status badge for error/trigger details.")
         st.download_button("Download watchlist status CSV", data=to_csv_bytes(display.drop(columns=["Rule Key", "Sort Rank", "Sort Distance"])), file_name="price_alert_status.csv", mime="text/csv", key="download_price_alert_status")
         if events:
             st.caption("Recent alert triggers (latest 20 events first)")
@@ -3811,26 +3822,39 @@ def render_market_session_quotes(quotes: Dict[str, Dict[str, Any]], active_ticke
     st.caption("ET · Auto-select recent session observations; Change = vs preceding regular close (regular: previous close). Session columns show latest observed prices, which can have different dates. Quotes may be delayed; nominal hours do not confirm an open venue.")
     active = set(active_tickers)
     rows = []
-    fallback, missing = [], []
+    fallback, missing, estimated = [], [], []
     for ticker, q in sorted(quotes.items()):
         if ticker in active and q.get("price") is None:
             missing.append(ticker)
-        elif ticker in active and not q.get("alert_eligible"):
+        elif ticker in active and not q.get("fresh_session", q.get("alert_eligible")):
             fallback.append(ticker)
+        elif ticker in active and q.get("price_kind") in ("INDICATIVE_MIDPOINT", "DELAYED_INDICATIVE_TRADE"):
+            estimated.append(ticker)
         def snapshot(name):
             v = q.get("sessions", {}).get(name, {})
             return f"{fmt_currency(v.get('price'))} ({fmt_pct(v.get('change_pct'))}) · {v.get('time', '')}" if v.get("price") is not None else "N/A"
+        nd = q.get("night_details", {})
         rows.append({"Ticker": ticker, "Session": q.get("session", "UNAVAILABLE"),
                      "Current Price": q.get("price"), "Change ($)": q.get("change"), "Change (%)": q.get("change_pct"), "Reference Price": q.get("reference_price"),
                      "Quote time (ET)": q.get("quote_time") or "N/A", "Source": q.get("source") or "N/A",
                      "Status": q.get("status", "Unavailable"), "Expected": q.get("expected_session", ""),
+                     "Price Type": q.get("price_kind", ""), "Age (s)": q.get("quote_age_seconds"),
+                     "Night Bid": nd.get("bid"), "Night Ask": nd.get("ask"), "Night Mid": nd.get("price"), "Spread (%)": nd.get("spread_pct"),
+                     "Bid/Ask Time (ET)": nd.get("bid_ask_time", ""), "Night Trade": nd.get("last_trade_price"),
+                     "Night Trade Time (ET)": nd.get("last_trade_time", ""), "Night Trade Type": nd.get("last_trade_kind", ""),
                      "Pre": snapshot("PRE"), "Regular": snapshot("REGULAR"), "After": snapshot("AFTER"), "Night": snapshot("OVERNIGHT"),
                      "Detail": q.get("session_note", "")})
     if missing:
         st.error("Missing holdings prices; portfolio valuation and P/L are incomplete: " + ", ".join(missing))
     if fallback:
         st.warning("Valuation uses last observed prices (not a fresh session quote): " + ", ".join(fallback))
-    render_semantic_table(pd.DataFrame(rows), {"Current Price": fmt_currency, "Change ($)": fmt_currency, "Change (%)": fmt_pct, "Reference Price": fmt_currency}, height=420)
+    if estimated:
+        st.info("Valuation uses indicative overnight estimates (not confirmed executions; price alerts blocked): " + ", ".join(estimated))
+    fresh_count = sum(bool(quotes[t].get("fresh_session")) for t in active if t in quotes)
+    if active:
+        st.caption(f"Current-session coverage: {fresh_count}/{len(active)} holdings · indicative: {len(estimated)} · fallback: {len(fallback)} · missing: {len(missing)}")
+    render_semantic_table(pd.DataFrame(rows), {"Current Price": fmt_currency, "Change ($)": fmt_currency, "Change (%)": fmt_pct, "Reference Price": fmt_currency,
+        "Night Bid": fmt_currency, "Night Ask": fmt_currency, "Night Mid": fmt_currency, "Night Trade": fmt_currency, "Spread (%)": fmt_pct, "Age (s)": lambda v: fmt_number(v, 0)}, height=420)
 
 
 def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends: pd.DataFrame, upcoming: pd.DataFrame, summary: Dict[str, float], concentration_threshold: float, cash_table: pd.DataFrame, market_quotes: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
@@ -4465,18 +4489,24 @@ def main() -> None:
         filtered_accounts = filtered_accounts[filtered_accounts["account_id"].astype(str).isin(controls["account_ids"])]
 
     tickers = sorted(filtered_tx["ticker"].dropna().astype(str).unique().tolist()) if not filtered_tx.empty else []
+    rules, alert_quality = normalize_price_alerts(st.session_state.price_alerts_df)
+    batch_tickers = set(tickers)
+    if controls["benchmark"] and controls["benchmark"] != "None":
+        batch_tickers.add(controls["benchmark"])
+    if controls["auto_refresh_running"] and not rules.empty:
+        batch_tickers.update(rules.loc[rules["enabled"], "ticker"])
     with st.spinner("Refreshing online market data..."):
-        online_data, online_quality = fetch_all_online_data(tickers, controls["period"], controls["benchmark"])
+        overnight_batch = fetch_overnight_batch(tuple(sorted(batch_tickers))) if session_at(datetime.now(ET)) == "OVERNIGHT" else None
+        online_data, online_quality = fetch_all_online_data(tickers, controls["period"], controls["benchmark"], overnight_batch)
         if st.session_state.last_online_refresh == "Not refreshed in this session":
             st.session_state.last_online_refresh = now_et_str()
 
     # Alert tickers are independent of portfolio positions and sidebar ticker filters.
-    rules, alert_quality = normalize_price_alerts(st.session_state.price_alerts_df)
     st.session_state._price_alert_rules = rules
     st.session_state._price_alert_monitor_enabled = bool(controls["auto_refresh_running"])
     alert_quotes = {}
     if controls["auto_refresh_running"] and not rules.empty:
-        alert_quotes = collect_alert_quotes(rules, online_data)
+        alert_quotes = collect_alert_quotes(rules, online_data, overnight_batch)
         statuses, latches, new_events = evaluate_price_alerts(
             rules, alert_quotes,
             st.session_state.get("price_alert_latches", {}),

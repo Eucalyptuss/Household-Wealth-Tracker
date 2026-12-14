@@ -9,6 +9,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import market_sessions as m
+import overnight_feed as o
 
 
 def at(day, clock):
@@ -60,12 +61,11 @@ class SessionTests(unittest.TestCase):
 
     def test_night_provider_and_midnight(self):
         f=fields("regularMarket",100,at(14,"16:00"))
-        with patch.object(m,"alpaca_overnight",return_value=({"price":106,"time":at(14,"23:55"),"source":"mock BOATS","max_age":20},"")):
-            q=m.fetch_session_quote("TEST",FakeTicker(f),at(15,"00:03"))
+        data={"feed":"boats","trade":{"p":106,"t":at(14,"23:59")}}
+        q=m.fetch_session_quote("TEST",FakeTicker(f),at(15,"00:03"),overnight_data=data)
         self.assertEqual((q["session"],q["price"],q["alert_eligible"]),("OVERNIGHT",106,True))
         self.assertAlmostEqual(q["change_pct"],0.06)
-        with patch.object(m,"alpaca_overnight",return_value=(None,"Not configured")):
-            q=m.fetch_session_quote("TEST",FakeTicker(f),at(14,"22:00"))
+        q=m.fetch_session_quote("TEST",FakeTicker(f),at(14,"22:00"),overnight_data={"note":"Not configured"})
         self.assertEqual(q["expected_session"],"OVERNIGHT")
         self.assertEqual(q["session"],"REGULAR")
         self.assertFalse(q["alert_eligible"])
@@ -73,13 +73,51 @@ class SessionTests(unittest.TestCase):
 
     def test_explicit_yahoo_night_and_stale(self):
         f={**fields("regularMarket",100,at(14,"16:00")),**fields("overnightMarket",102,at(14,"22:00"))}
-        with patch.object(m,"alpaca_overnight") as api:
+        with patch.object(m,"alpaca_latest_batch") as api:
             q=m.fetch_session_quote("TEST",FakeTicker(f),at(14,"22:02"))
             api.assert_not_called()
         self.assertEqual(q["session"],"OVERNIGHT")
-        with patch.object(m,"alpaca_overnight",return_value=(None,"No recent quote")):
-            q=m.fetch_session_quote("TEST",FakeTicker(f),at(15,"01:00"))
+        q=m.fetch_session_quote("TEST",FakeTicker(f),at(15,"01:00"),overnight_data={"note":"No recent quote"})
         self.assertFalse(q["alert_eligible"])
+
+    def test_yahoo_alias_and_friday_regression(self):
+        f={**fields("regularMarket",100,at(11,"16:00")),"marketState":"PREPRE",**fields("postMarket",102,at(11,"19:59"))}
+        q=m.fetch_session_quote("TEST",FakeTicker(f),at(13,"22:00"),overnight_data={})
+        self.assertEqual(q["session"],"AFTER")
+        self.assertFalse(q["fresh_session"])
+        for state,prefix in [("PREPRE","postMarket"),("POSTPOST","extendedMarket")]:
+            f.update({"marketState":state,**fields(prefix,104,at(13,"21:59"))})
+            q=m.fetch_session_quote("TEST",FakeTicker(f),at(13,"22:00"),overnight_data={})
+            self.assertEqual((q["session"],q["price"],q["alert_eligible"]),("OVERNIGHT",104,True))
+            self.assertAlmostEqual(q["change_pct"],0.04)
+
+    def test_midpoint_and_delayed_trade_are_not_alerts(self):
+        f=fields("regularMarket",100,at(11,"16:00"))
+        d={"feed":"overnight","quote":{"bp":104,"ap":106,"bs":1,"as":1,"t":at(13,"21:59")},"trade":{"p":103,"t":at(13,"21:45")}}
+        q=m.fetch_session_quote("TEST",FakeTicker(f),at(13,"22:00"),overnight_data=d)
+        self.assertEqual((q["price"],q["price_kind"],q["fresh_session"],q["alert_eligible"]),(105,"INDICATIVE_MIDPOINT",True,False))
+        self.assertAlmostEqual(q["change_pct"],0.05)
+        self.assertEqual(q["night_details"]["last_trade_price"],103)
+        self.assertEqual(q["quote_age_seconds"],60)
+        d["quote"]["t"]=at(13,"21:50")
+        q=m.fetch_session_quote("TEST",FakeTicker(f),at(13,"22:00"),overnight_data=d)
+        self.assertEqual((q["price"],q["price_kind"],q["alert_eligible"]),(103,"DELAYED_INDICATIVE_TRADE",False))
+        d["trade"]["t"]=at(11,"19:59")
+        q=m.fetch_session_quote("TEST",FakeTicker(f),at(13,"22:00"),overnight_data=d)
+        self.assertFalse(q["fresh_session"])
+        self.assertEqual(q["price"],100)
+
+    def test_midpoint_validation(self):
+        for row in ({"bp":101,"ap":100},{"bp":0,"ap":100},{"bp":100,"ap":110},{"bp":100,"ap":101,"bs":0},{"bp":float("nan"),"ap":100}):
+            self.assertIsNone(o.midpoint(row))
+        self.assertEqual(o.midpoint({"bp":100,"ap":101})["price"],100.5)
+
+    def test_yahoo_night_bar_requires_volume(self):
+        t=FakeTicker(fields("regularMarket",100,at(11,"16:00")),bars=[(at(13,"21:59"),104)])
+        t.bars["Volume"]=0
+        self.assertFalse(m.fetch_session_quote("TEST",t,at(13,"22:00"),overnight_data={})["fresh_session"])
+        t.bars["Volume"]=2
+        self.assertEqual(m.fetch_session_quote("TEST",t,at(13,"22:00"),overnight_data={})["price"],104)
 
     def test_untimestamped_future_and_weekend(self):
         q=m.fetch_session_quote("TEST",FakeTicker({"preMarketPrice":999,**fields("regularMarket",100,at(11,"16:00"))}),at(14,"08:00"))
@@ -107,22 +145,27 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(m.positive(float("nan")))
         self.assertIsNone(m.quote_time("2026-12-14 08:00"))
 
-    def test_alpaca_auth_and_delay(self):
+    def test_alpaca_auth_and_batch(self):
         settings={"APCA_API_KEY_ID":"mock-key","APCA_API_SECRET_KEY":"mock-secret","HWT_ALPACA_OVERNIGHT_FEED":"overnight"}
-        with patch.object(m.requests,"get") as get:
+        with patch.object(o.requests,"get") as get:
             get.return_value.status_code=200
-            get.return_value.json.return_value={"trades":{"TEST":{"p":106,"t":"2026-12-15T03:30:00Z"}}}
-            trade,error=m.alpaca_overnight("TEST",settings)
-            self.assertEqual(error,"")
-            self.assertEqual(trade["max_age"],35)
-            self.assertIn("delayed",trade["source"])
+            get.return_value.json.return_value={"quotes":{"TEST":{"bp":105,"ap":106,"t":"2026-12-15T03:30:00Z"}},"trades":{"TEST":{"p":106,"t":"2026-12-15T03:30:00Z"}}}
+            data=o.alpaca_latest_batch(["TEST","BRK-B"],settings)
+            self.assertEqual(get.call_count,2)
+            self.assertEqual(data["TEST"]["quote"]["bp"],105)
+            self.assertEqual(data["TEST"]["trade"]["p"],106)
             self.assertFalse(get.call_args.kwargs["allow_redirects"])
             self.assertEqual(get.call_args.kwargs["params"]["feed"],"overnight")
-            self.assertNotIn("mock-secret",str(trade))
+            self.assertEqual(get.call_args.kwargs["params"]["symbols"],"BRK.B,TEST")
+            self.assertNotIn("mock-secret",str(data))
             get.return_value.status_code=403
-            trade,error=m.alpaca_overnight("TEST",settings)
-            self.assertIsNone(trade)
-            self.assertIn("403",error)
+            data=o.alpaca_latest_batch(["TEST"],settings)
+            self.assertEqual(data["TEST"]["trade"],{})
+            self.assertIn("403",data["TEST"]["note"])
+        with patch.dict(o.os.environ,{},clear=True),patch.object(o.requests,"get") as get:
+            data=o.alpaca_latest_batch(["TEST"],{})
+            get.assert_not_called()
+            self.assertIn("not configured",data["TEST"]["note"])
 
 
 if __name__ == "__main__":
