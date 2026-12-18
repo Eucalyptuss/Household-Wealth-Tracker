@@ -18,6 +18,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
+from market_sessions import fetch_session_quote, session_at
+from overnight_feed import alpaca_latest_batch
 try:
     from streamlit_autorefresh import st_autorefresh
 except Exception:
@@ -30,7 +32,7 @@ from zoneinfo import ZoneInfo
 
 APP_TITLE = "Household Wealth Tracker"
 CREATOR_NAME = "Eucalyptuss"
-APP_VERSION = "1.0.31"
+APP_VERSION = "1.0.34"
 BASE_DIR = Path(__file__).resolve().parent
 ET = ZoneInfo("America/New_York")
 TODAY = datetime.now(ET).date()
@@ -961,7 +963,7 @@ def evaluate_price_alerts(
         except (TypeError, ValueError):
             price = float("nan")
         currency = str(quote.get("currency", "USD") or "USD").upper()
-        good_price = math.isfinite(price) and price > 0 and currency == "USD"
+        good_price = math.isfinite(price) and price > 0 and currency == "USD" and bool(quote.get("alert_eligible", True)) and not quote.get("error")
         status = "Disabled" if not enabled else "Price unavailable"
         if enabled and good_price:
             reached = price >= target if direction == "ABOVE" else price <= target
@@ -972,6 +974,7 @@ def evaluate_price_alerts(
                     "Ticker": ticker, "Direction": direction,
                     "Target Price": target, "Current Price": price,
                     "Triggered At": stamp, "Alert ID": str(rule["alert_id"]),
+                    "Quote Session": str(quote.get("session", "")), "Quote Time (ET)": str(quote.get("quote_time", "")),
                     "Note": str(rule["note"]),
                 })
             elif reached:
@@ -992,21 +995,24 @@ def evaluate_price_alerts(
             "Note": str(rule["note"]),
             "Rule Key": key,
             # as_of identifies when yfinance lookup ran, not the actual exchange trade time.
-            "Price Fetched At": str(quote.get("as_of", "") or "") if good_price else "",
+            "Price Fetched At": str(quote.get("as_of", "") or "") if enabled else "",
+            "Quote Session": str(quote.get("session", "") or ""),
+            "Quote Time (ET)": str(quote.get("quote_time", "") or ""),
+            "Quote Source": str(quote.get("source", "") or ""),
             "Last Triggered": str(old.get("last_triggered_at", "") or ""),
-            "Error": (str(quote.get("error", "")) if enabled else "") or ("No valid USD quote" if enabled and not good_price else ""),
+            "Error": (str(quote.get("error", "")) if enabled else "") or (str(quote.get("session_note") or "No valid USD quote") if enabled and not good_price else ""),
         })
     return pd.DataFrame(rows), next_state, triggers
 
 
-def collect_alert_quotes(rules: pd.DataFrame, online_data: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def collect_alert_quotes(rules: pd.DataFrame, online_data: Dict[str, Dict[str, Any]], overnight_batch=None) -> Dict[str, Dict[str, Any]]:
     """Reuse holdings quotes when possible; alert-only tickers need price lookups only."""
     quotes: Dict[str, Dict[str, Any]] = {}
     if rules is None or rules.empty:
         return quotes
     for ticker in rules.loc[rules["enabled"], "ticker"].unique():
         saved = online_data.get(ticker, {}).get("price")
-        quotes[ticker] = saved if isinstance(saved, dict) else fetch_current_price(ticker)
+        quotes[ticker] = saved if isinstance(saved, dict) else (fetch_current_price(ticker, overnight_batch.get(ticker)) if overnight_batch is not None else fetch_current_price(ticker))
     return quotes
 
 
@@ -1024,41 +1030,29 @@ class PriceResult:
     error: Optional[str] = None
 
 
-@st.cache_data(ttl=15 * 60, show_spinner=False)
-def fetch_current_price(ticker: str) -> Dict[str, Any]:
-    result = PriceResult(ticker=ticker, price=None, currency="USD", as_of=now_et_str(), error=None)
+def market_data_settings():
+    settings = {}
     try:
-        ticker_obj = yf.Ticker(ticker)
-        try:
-            fast_info = ticker_obj.fast_info
-            for key in ["last_price", "regular_market_price", "previous_close", "lastPrice"]:
-                value = None
-                try:
-                    value = fast_info.get(key) if hasattr(fast_info, "get") else getattr(fast_info, key, None)
-                except Exception:
-                    value = None
-                if value is not None and not pd.isna(value) and float(value) > 0:
-                    result.price = float(value)
-                    break
-            try:
-                currency = fast_info.get("currency") if hasattr(fast_info, "get") else getattr(fast_info, "currency", None)
-                if currency:
-                    result.currency = str(currency)
-            except Exception:
-                pass
-        except Exception:
-            pass
-        if result.price is None:
-            hist = ticker_obj.history(period="5d", auto_adjust=False)
-            if hist is not None and not hist.empty and "Close" in hist.columns:
-                close = hist["Close"].dropna()
-                if not close.empty and float(close.iloc[-1]) > 0:
-                    result.price = float(close.iloc[-1])
-        if result.price is None:
-            result.error = "No current price returned by yfinance."
-    except Exception as exc:
-        result.error = f"Current price lookup failed: {exc}"
-    return result.__dict__
+        for key in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY", "HWT_ALPACA_OVERNIGHT_FEED"):
+            settings[key] = st.secrets.get(key)
+    except Exception:
+        pass  # Environment variables are also supported; never expose secrets.
+    return settings
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_overnight_batch(tickers: tuple):
+    return alpaca_latest_batch(tickers, market_data_settings())
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_current_price(ticker: str, overnight_data=None) -> Dict[str, Any]:
+    try:
+        return fetch_session_quote(ticker, yf.Ticker(ticker), settings=market_data_settings(), overnight_data=overnight_data)
+    except Exception:
+        return {"ticker": ticker, "price": None, "currency": "UNKNOWN", "as_of": now_et_str(),
+                "session": "UNAVAILABLE", "alert_eligible": False, "status": "Unavailable",
+                "error": "Session quote lookup failed", "session_note": "Session quote lookup failed"}
 
 
 @st.cache_data(ttl=60 * 60, show_spinner=False)
@@ -1095,14 +1089,14 @@ def fetch_dividend_history(ticker: str) -> Dict[str, Any]:
         return {"ticker": ticker, "dividends": pd.DataFrame(columns=["Date", "Dividend"]), "error": f"Dividend lookup failed: {exc}", "info": None}
 
 
-def fetch_all_online_data(tickers: List[str], period: str, benchmark: str) -> Tuple[Dict[str, Dict[str, Any]], pd.DataFrame]:
+def fetch_all_online_data(tickers: List[str], period: str, benchmark: str, overnight_batch=None) -> Tuple[Dict[str, Dict[str, Any]], pd.DataFrame]:
     online: Dict[str, Dict[str, Any]] = {}
     quality: List[Dict[str, Any]] = []
     tickers_to_fetch = sorted({t for t in tickers if str(t).strip()})
     if benchmark and benchmark != "None":
         tickers_to_fetch = sorted(set(tickers_to_fetch + [benchmark]))
     for ticker in tickers_to_fetch:
-        price = fetch_current_price(ticker)
+        price = fetch_current_price(ticker, overnight_batch.get(ticker)) if overnight_batch is not None else fetch_current_price(ticker)
         history = fetch_price_history(ticker, period)
         dividends = fetch_dividend_history(ticker)
         online[ticker] = {"price": price, "history": history, "dividends": dividends}
@@ -1390,7 +1384,7 @@ def build_portfolio_tables(
     summary["total_pl"] = summary["realized_pl"] + summary["unrealized_pl"]
     summary["total_return_pct"] = summary["total_pl"] / tracked_cost if tracked_cost else np.nan
     summary["dividend_inclusive_pl"] = summary["total_pl"] + summary["actual_dividends_all_time"]
-    summary["dividend_adjusted_return_pct"] = summary["dividend_inclusive_pl"] / tracked_cost if tracked_cost else np.nan
+    # Account-wide return is computed after cash and confirmed net capital are available.
     summary["unrealized_return_pct"] = summary["unrealized_pl"] / current_open_cost if current_open_cost else np.nan
     summary["realized_return_pct"] = summary["realized_pl"] / sold_cost_basis if sold_cost_basis else np.nan
     summary["actual_dividend_ytd_yield"] = summary["actual_dividends_ytd"] / tracked_cost if tracked_cost else np.nan
@@ -1929,6 +1923,158 @@ def apply_cash_summary(summary: Dict[str, float], cash_table: pd.DataFrame) -> D
     out["cash_interest_last_12m"] = safe_float(cash_table.get("Cash Interest Last 12M", pd.Series(dtype=float)).sum())
     out["estimated_annual_cash_interest"] = safe_float(cash_table.get("Estimated Annual Cash Interest", pd.Series(dtype=float)).sum())
     out["estimated_cash_yield"] = out["estimated_annual_cash_interest"] / cash_balance if cash_balance else np.nan
+    return out
+
+
+def _through_date(frame: pd.DataFrame, column: str, as_of: date) -> pd.DataFrame:
+    """Exclude scheduled future rows from current valuation without editing the CSV."""
+    if frame.empty:
+        return frame.copy()
+    dates = pd.to_datetime(frame[column], errors="coerce").dt.date
+    return frame.loc[dates.notna() & (dates <= as_of)].copy()
+
+
+def apply_simple_cumulative_return(
+    summary: Dict[str, Any], cash_events: pd.DataFrame, transactions: pd.DataFrame,
+    dividends: pd.DataFrame, accounts: pd.DataFrame, holdings: pd.DataFrame,
+    cash_table: pd.DataFrame, online_data: Dict[str, Dict[str, Any]], *,
+    ticker_subset: bool = False, ledger_errors: bool = False, as_of: Optional[date] = None,
+) -> Dict[str, Any]:
+    """Account-lifetime net-capital return, not a time-weighted or annualized return.
+
+    Use a verified net-capital snapshot at the latest INITIAL_BALANCE date, or
+    a confirmed complete funding history from inception. Never infer principal
+    from turnover, current cost basis, or an unconfirmed cash snapshot.
+    Inputs must be the same account scope and as-of date used by build_cash_table.
+    """
+    out = dict(summary)
+    out.update(cumulative_profit=np.nan, cumulative_return_pct=np.nan,
+               net_invested_capital=np.nan, cumulative_return_reason="")
+
+    def unavailable(reason: str) -> Dict[str, Any]:
+        out["cumulative_return_reason"] = reason
+        return out
+
+    if ticker_subset:
+        return unavailable("Select all tickers for account-wide return.")
+    if ledger_errors:
+        return unavailable("Resolve ledger errors or duplicate rows in Data Quality.")
+    if cash_table.empty:
+        return unavailable("No account cash data.")
+    as_of = as_of or TODAY
+    events = _through_date(cash_events, "date", as_of)
+    tx = _through_date(transactions, "transaction_date", as_of)
+    div = _through_date(dividends, "payment_date", as_of)
+    for frame, cols in ((tx, ("shares", "price", "fee")), (div, ("net_amount",))):
+        if not frame.empty and any(not np.isfinite(pd.to_numeric(frame[c], errors="coerce")).all() for c in cols):
+            return unavailable("Non-finite transaction or dividend amount.")
+    account_ids = set(cash_table["Account ID"].astype(str))
+    if cash_table["Account ID"].astype(str).duplicated().any():
+        return unavailable("Duplicate account cash rows.")
+    meta = account_lookup(accounts)
+    if any(a not in meta or str(meta[a].get("currency", "")).upper() != "USD" for a in account_ids):
+        return unavailable("All accounts must be registered and USD-denominated.")
+    active = holdings.loc[holdings["Holding Status"] == "Active"] if not holdings.empty else holdings
+    if not active.empty:
+        if not set(active["Account ID"].astype(str)).issubset(account_ids):
+            return unavailable("Missing cash data for an active account.")
+        for _, row in active.iterrows():
+            quote = online_data.get(str(row["Ticker"]), {}).get("price", {})
+            p = safe_float(row["Current Price"], np.nan)
+            mv = safe_float(row["Market Value"], np.nan)
+            shares = safe_float(row["Shares"], np.nan)
+            if (not math.isfinite(p) or p <= 0 or not math.isfinite(mv)
+                    or not math.isfinite(shares) or shares <= 0
+                    or not math.isclose(mv, p * shares, rel_tol=1e-9, abs_tol=0.01)
+                    or str(quote.get("currency", "")).upper() != "USD" or quote.get("error")):
+                return unavailable(f"Valid USD quote required: {row['Ticker']}.")
+    cash_values = pd.to_numeric(cash_table["Current Cash"], errors="coerce")
+    if not np.isfinite(cash_values).all():
+        return unavailable("Invalid current cash balance.")
+    capital_parts = []
+    for account_id in sorted(account_ids):
+        ae = events.loc[events["account_id"].astype(str) == account_id].copy()
+        at = tx.loc[tx["account_id"].astype(str) == account_id]
+        ad = div.loc[div["account_id"].astype(str) == account_id]
+        init = ae.loc[ae["event_type"] == "INITIAL_BALANCE"].sort_values("date")
+        if init.empty:
+            return unavailable(f"{account_id}: INITIAL_BALANCE required.")
+        last = init.iloc[-1]
+        baseline = pd.Timestamp(last["date"]).date()
+        if (pd.to_datetime(init["date"]).dt.date == baseline).sum() != 1:
+            return unavailable(f"{account_id}: ambiguous cash baseline.")
+        cash_row = cash_table.loc[cash_table["Account ID"].astype(str) == account_id].iloc[0]
+        if pd.isna(cash_row["Initial Balance Date"]) or pd.Timestamp(cash_row["Initial Balance Date"]).date() != baseline:
+            return unavailable(f"{account_id}: cash baseline mismatch.")
+        amount = pd.to_numeric(ae["amount"], errors="coerce")
+        if not np.isfinite(amount).all() or (amount.loc[ae["event_type"] != "ADJUSTMENT"] < 0).any():
+            return unavailable(f"{account_id}: invalid cash event amount.")
+        if not set(ae["event_type"]).issubset(CASH_EVENT_TYPES):
+            return unavailable(f"{account_id}: unsupported cash event.")
+        post = ae.loc[pd.to_datetime(ae["date"]).dt.date > baseline]
+        note = str(last.get("note", ""))
+        # A snapshot covers all activity through the end of its date.
+        # Exactly one plain decimal marker; malformed or duplicate tags fail closed.
+        tags = re.findall(r"(?i)\bNET_INVESTED_CAPITAL\s*=\s*([^;\s]+)", note)
+        complete = bool(re.search(r"(?i)\bCAPITAL_HISTORY_COMPLETE\b", note))
+        if complete and (tags or "NET_INVESTED_CAPITAL" in note.upper()):
+            return unavailable(f"{account_id}: use only one capital confirmation mode.")
+        if complete:
+            # Confirmed lifetime ledger must reproduce the cash snapshot from zero.
+            # Earlier INITIAL_BALANCE rows are snapshots, not contributions.
+            pre = ae.loc[pd.to_datetime(ae["date"]).dt.date <= baseline]
+            bt = at.loc[pd.to_datetime(at["transaction_date"]).dt.date <= baseline] if not at.empty else at
+            bd = ad.loc[pd.to_datetime(ad["payment_date"]).dt.date <= baseline] if not ad.empty else ad
+            trade_cash = 0.0
+            if not bt.empty:
+                trade_cash = math.fsum((-1 if r["transaction_type"] == "BUY" else 1) * float(r["shares"]) * float(r["price"]) - float(r["fee"]) for _, r in bt.iterrows())
+            baseline_cash = math.fsum(_cash_event_impact(r["event_type"], r["amount"]) for _, r in pre.iterrows()) + trade_cash + float(bd["net_amount"].sum())
+            if not math.isclose(baseline_cash, float(last["amount"]), rel_tol=0, abs_tol=0.02):
+                return unavailable(f"{account_id}: full-history cash does not reconcile.")
+            funding = ae
+            base_capital = 0.0
+        elif len(tags) == 1 and re.fullmatch(r"[+-]?\d+(?:\.\d{1,2})?", tags[0]):
+            base_capital = float(tags[0])
+            if not math.isfinite(base_capital):
+                return unavailable(f"{account_id}: invalid confirmed net capital.")
+            funding = post
+        else:
+            return unavailable(f"{account_id}: confirm net capital in INITIAL_BALANCE note.")
+        # Explicitly classify corrections using the existing note field, never guess.
+        capital_adjustments = []
+        for _, adjustment in funding.loc[funding["event_type"] == "ADJUSTMENT"].iterrows():
+            annotation = str(adjustment.get("note", ""))
+            is_capital = bool(re.search(r"(?i)\bCAPITAL_FLOW\b", annotation))
+            is_noncapital = bool(re.search(r"(?i)\bNON_CAPITAL_ADJUSTMENT\b", annotation))
+            if is_capital == is_noncapital:
+                return unavailable(f"{account_id}: classify ADJUSTMENT in note.")
+            if is_capital:
+                capital_adjustments.append(float(adjustment["amount"]))
+        # Prevent the usual SPAXX double entry (same payment in both ledgers).
+        interest = ae.loc[ae["event_type"] == "INTEREST"]
+        if not complete:
+            interest = interest.loc[pd.to_datetime(interest["date"]).dt.date > baseline]
+        for _, item in interest.iterrows():
+            if not ad.empty:
+                duplicate = ((pd.to_datetime(ad["payment_date"]).dt.date == pd.Timestamp(item["date"]).date())
+                             & (ad["ticker"].astype(str).str.upper() == str(item.get("cash_label", "")).upper())
+                             & np.isclose(pd.to_numeric(ad["net_amount"], errors="coerce"), float(item["amount"]), rtol=0, atol=0.005))
+                if duplicate.any():
+                    return unavailable(f"{account_id}: possible duplicate cash interest/dividend.")
+        capital_parts.append(base_capital + math.fsum(capital_adjustments) + math.fsum(_cash_event_impact(r["event_type"], r["amount"]) for _, r in funding.loc[funding["event_type"].isin(["CONTRIBUTION", "WITHDRAWAL"])].iterrows()))
+    capital = math.fsum(capital_parts)
+    current_value = math.fsum(float(v) for v in active["Market Value"]) if not active.empty else 0.0
+    value = current_value + math.fsum(float(v) for v in cash_values)
+    displayed_value = safe_float(summary.get("total_account_value"), np.nan)
+    if not math.isfinite(value) or not math.isfinite(displayed_value) or not math.isclose(value, displayed_value, rel_tol=1e-9, abs_tol=0.01):
+        return unavailable("Account valuation does not reconcile.")
+    if not math.isfinite(capital):
+        return unavailable("Invalid net invested capital.")
+    profit = value - capital
+    out.update(net_invested_capital=capital, cumulative_profit=profit)
+    if capital <= 0.005:
+        return unavailable("Net invested capital is zero/negative; return % unavailable.")
+    out["cumulative_return_pct"] = profit / capital
     return out
 
 
@@ -3017,7 +3163,7 @@ def render_source_footer(last_refresh: str) -> None:
             <b>Alert Source:</b> {html.escape(str(st.session_state.get('price_alerts_source', 'unknown')))} &nbsp; | &nbsp;
             <b>Accounts Source:</b> {st.session_state.get('accounts_source', 'unknown')}<br>
             <b>Last Online Refresh:</b> {last_refresh} &nbsp; | &nbsp;
-            <b>Price Source:</b> yfinance &nbsp; | &nbsp;
+            <b>Price Source:</b> Yahoo Finance / optional Alpaca overnight &nbsp; | &nbsp;
             <b>Dividend Forecast:</b> yfinance historical dividends + estimated pattern &nbsp; | &nbsp;
             <b>Code Version:</b> {APP_VERSION}
         </div>
@@ -3060,7 +3206,7 @@ def _semantic_class(value: Any, column_name: str) -> str:
                 return "hwt-blue"
             return ""
 
-    if any(k in low for k in ["p/l", "return", "drawdown", "difference"]):
+    if any(k in low for k in ["p/l", "return", "drawdown", "difference", "change"]):
         try:
             numeric = float(value)
             if numeric > 0:
@@ -3215,7 +3361,7 @@ def render_sidebar(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame) -> Dict
     auto_refresh_enabled = st.sidebar.checkbox(
         "Auto Refresh Online Data",
         value=False,
-        help="Automatically clear cached online market data and rerun the dashboard at the selected interval.",
+        help="Automatically refresh session quotes at the selected interval; historical prices and dividends retain their existing cache TTLs.",
     )
     auto_refresh_seconds = st.sidebar.number_input(
         "Auto refresh interval (seconds)",
@@ -3226,6 +3372,8 @@ def render_sidebar(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame) -> Dict
         disabled=not auto_refresh_enabled,
         help="Default is 60 seconds. Auto refresh is disabled on first load.",
     )
+    if not auto_refresh_enabled:
+        st.session_state["_last_online_autorefresh_count"] = -1
     if auto_refresh_enabled:
         if st_autorefresh is None:
             st.sidebar.warning("Install streamlit-autorefresh to enable automatic refresh.")
@@ -3240,7 +3388,8 @@ def render_sidebar(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame) -> Dict
                 st.session_state["_last_online_autorefresh_count"] = refresh_count
                 # Refresh at activation (count=0), too. Otherwise old cached
                 # prices may trigger alerts before the first timed poll.
-                st.cache_data.clear()
+                fetch_current_price.clear()
+                fetch_overnight_batch.clear()
                 st.session_state.last_online_refresh = now_et_str()
 
     with st.sidebar.expander("Target Price Alerts (CSV)", expanded=False):
@@ -3462,7 +3611,7 @@ def build_price_alert_display_table(
     columns = [
         "Ticker", "Status", "Direction", "Current Price", "Target Price",
         "Gap ($)", "Gap (%)", "Move Needed (%)", "Move Direction",
-        "Last Checked", "Price Fetched At", "Last Triggered",
+        "Last Checked", "Price Fetched At", "Last Triggered", "Quote Session", "Quote Time (ET)", "Quote Source",
         "Alert ID", "Note", "Error", "Rule Key", "Sort Rank", "Sort Distance",
     ]
     if rules is None or rules.empty:
@@ -3529,6 +3678,9 @@ def build_price_alert_display_table(
             "Move Direction": condition,
             "Last Checked": str(prior.get("Last Checked", "Not checked") or "Not checked") if enabled else "—",
             "Price Fetched At": str(prior.get("Price Fetched At", "") or ""),
+            "Quote Session": str(prior.get("Quote Session", "") or ""),
+            "Quote Time (ET)": str(prior.get("Quote Time (ET)", "") or ""),
+            "Quote Source": str(prior.get("Quote Source", "") or ""),
             "Last Triggered": str(prior.get("Last Triggered", "") or ""),
             "Alert ID": str(rule["alert_id"]),
             "Note": str(rule.get("note", "")),
@@ -3548,7 +3700,8 @@ def price_alerts_table_html(display: pd.DataFrame) -> str:
     head = (
         ("Ticker", "Monitored ticker"),
         ("Status", "Current alert monitoring status"),
-        ("Current", "Last valid USD quote from the most recent monitoring run"),
+        ("Current", "Valid session USD quote from the most recent monitoring run"),
+        ("Session", "Session of the quote, not the scheduled session"),
         ("Target", "Alert trigger price in USD"),
         ("Gap ($)", "Current price minus target price (USD)"),
         ("Gap (%)", "(Current price / target price - 1) × 100"),
@@ -3574,6 +3727,8 @@ def price_alerts_table_html(display: pd.DataFrame) -> str:
         tooltip = " | ".join(part for part in [
             status, f"Alert: {row['Alert ID']}",
             f"Price fetched: {row['Price Fetched At']}" if row['Price Fetched At'] else "",
+            f"Quote time: {row['Quote Time (ET)']}" if row['Quote Time (ET)'] else "",
+            f"Source: {row['Quote Source']}" if row['Quote Source'] else "",
             f"Last triggered: {row['Last Triggered']}" if row['Last Triggered'] else "",
             f"Error: {row['Error']}" if row['Error'] else "",
         ] if part)
@@ -3602,6 +3757,7 @@ def price_alerts_table_html(display: pd.DataFrame) -> str:
             (html.escape(str(row['Ticker'])), "hwt-alert-ticker"),
             (f"<span class='hwt-alert-badge hwt-alert-{tone}' title='{escaped_tooltip}'>{html.escape(status)}</span>", ""),
             (html.escape(format_money(row["Current Price"])), "hwt-alert-num hwt-alert-bold"),
+            (f"<span title='{html.escape(str(row['Quote Time (ET)']) + ' | ' + str(row['Quote Source']), quote=True)}'>{html.escape(str(row['Quote Session'] or '—'))}</span>", "hwt-alert-muted"),
             (html.escape(format_money(row["Target Price"])), "hwt-alert-num"),
             (html.escape(format_money(row["Gap ($)"], signed=True)), "hwt-alert-num"),
             (html.escape(format_percent(row["Gap (%)"], signed=True)), "hwt-alert-num"),
@@ -3645,7 +3801,7 @@ def render_target_alerts_overview() -> None:
             st.metric("Unchecked / No quote", int((display["Sort Rank"] == 3).sum()) if enabled else "—")
         st.markdown(price_alerts_table_html(display), unsafe_allow_html=True)
         st.caption("Gap (%) = (current − target) / target; signed values show which side of the target the last price is on. To trigger = % move still needed from current price; ↑ rise or ↓ fall. 'Near' means ≤2% away (not an early alert).")
-        st.caption("Quotes may be delayed or reflect the last close. Last check is the app's check time, not the exchange trade timestamp. Scroll the table horizontally on small screens; hover a status badge for error/trigger details.")
+        st.caption("Only recent matching-session USD trade/bar observations can trigger/rearm alerts; indicative midpoint and delayed indicative trades are excluded. Quotes may be delayed. Last check is the app's check time; hover Session for quote time and source. Scroll the table horizontally on small screens; hover a status badge for error/trigger details.")
         st.download_button("Download watchlist status CSV", data=to_csv_bytes(display.drop(columns=["Rule Key", "Sort Rank", "Sort Distance"])), file_name="price_alert_status.csv", mime="text/csv", key="download_price_alert_status")
         if events:
             st.caption("Recent alert triggers (latest 20 events first)")
@@ -3658,7 +3814,50 @@ def render_target_alerts_overview() -> None:
 # ============================================================
 
 
-def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends: pd.DataFrame, upcoming: pd.DataFrame, summary: Dict[str, float], concentration_threshold: float, cash_table: pd.DataFrame) -> None:
+def render_market_session_quotes(quotes: Dict[str, Dict[str, Any]], active_tickers: Iterable[str]) -> None:
+    """Display selected valuation quotes and individual observed session prices."""
+    if not quotes:
+        return
+    st.markdown("### Market Session Prices")
+    st.caption("ET · Auto-select recent session observations; Change = vs preceding regular close (regular: previous close). Session columns show latest observed prices, which can have different dates. Quotes may be delayed; nominal hours do not confirm an open venue.")
+    active = set(active_tickers)
+    rows = []
+    fallback, missing, estimated = [], [], []
+    for ticker, q in sorted(quotes.items()):
+        if ticker in active and q.get("price") is None:
+            missing.append(ticker)
+        elif ticker in active and not q.get("fresh_session", q.get("alert_eligible")):
+            fallback.append(ticker)
+        elif ticker in active and q.get("price_kind") in ("INDICATIVE_MIDPOINT", "DELAYED_INDICATIVE_TRADE"):
+            estimated.append(ticker)
+        def snapshot(name):
+            v = q.get("sessions", {}).get(name, {})
+            return f"{fmt_currency(v.get('price'))} ({fmt_pct(v.get('change_pct'))}) · {v.get('time', '')}" if v.get("price") is not None else "N/A"
+        nd = q.get("night_details", {})
+        rows.append({"Ticker": ticker, "Session": q.get("session", "UNAVAILABLE"),
+                     "Current Price": q.get("price"), "Change ($)": q.get("change"), "Change (%)": q.get("change_pct"), "Reference Price": q.get("reference_price"),
+                     "Quote time (ET)": q.get("quote_time") or "N/A", "Source": q.get("source") or "N/A",
+                     "Status": q.get("status", "Unavailable"), "Expected": q.get("expected_session", ""),
+                     "Price Type": q.get("price_kind", ""), "Age (s)": q.get("quote_age_seconds"),
+                     "Night Bid": nd.get("bid"), "Night Ask": nd.get("ask"), "Night Mid": nd.get("price"), "Spread (%)": nd.get("spread_pct"),
+                     "Bid/Ask Time (ET)": nd.get("bid_ask_time", ""), "Night Trade": nd.get("last_trade_price"),
+                     "Night Trade Time (ET)": nd.get("last_trade_time", ""), "Night Trade Type": nd.get("last_trade_kind", ""),
+                     "Pre": snapshot("PRE"), "Regular": snapshot("REGULAR"), "After": snapshot("AFTER"), "Night": snapshot("OVERNIGHT"),
+                     "Detail": q.get("session_note", "")})
+    if missing:
+        st.error("Missing holdings prices; portfolio valuation and P/L are incomplete: " + ", ".join(missing))
+    if fallback:
+        st.warning("Valuation uses last observed prices (not a fresh session quote): " + ", ".join(fallback))
+    if estimated:
+        st.info("Valuation uses indicative overnight estimates (not confirmed executions; price alerts blocked): " + ", ".join(estimated))
+    fresh_count = sum(bool(quotes[t].get("fresh_session")) for t in active if t in quotes)
+    if active:
+        st.caption(f"Current-session coverage: {fresh_count}/{len(active)} holdings · indicative: {len(estimated)} · fallback: {len(fallback)} · missing: {len(missing)}")
+    render_semantic_table(pd.DataFrame(rows), {"Current Price": fmt_currency, "Change ($)": fmt_currency, "Change (%)": fmt_pct, "Reference Price": fmt_currency,
+        "Night Bid": fmt_currency, "Night Ask": fmt_currency, "Night Mid": fmt_currency, "Night Trade": fmt_currency, "Spread (%)": fmt_pct, "Age (s)": lambda v: fmt_number(v, 0)}, height=420)
+
+
+def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends: pd.DataFrame, upcoming: pd.DataFrame, summary: Dict[str, float], concentration_threshold: float, cash_table: pd.DataFrame, market_quotes: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
     render_version_banner()
     render_target_alerts_overview()
     st.subheader("Portfolio Summary")
@@ -3680,8 +3879,13 @@ def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends
     with d2:
         render_kpi_card("Actual Dividends All-Time", fmt_currency_with_pct(summary["actual_dividends_all_time"], summary.get("actual_dividend_all_time_yield"), signed=False), "From dividends.csv", "blue")
     with d3:
-        tone = "positive" if summary["dividend_inclusive_pl"] >= 0 else "negative"
-        render_kpi_card("Total Return incl. Dividends", fmt_currency_with_pct(summary["dividend_inclusive_pl"], summary.get("dividend_adjusted_return_pct")), "Realized + unrealized + dividends", tone)
+        profit = summary.get("cumulative_profit", np.nan)
+        rate = summary.get("cumulative_return_pct", np.nan)
+        reason = summary.get("cumulative_return_reason", "")
+        tone = "neutral" if pd.isna(profit) else ("positive" if profit >= 0 else "negative")
+        value = fmt_currency_with_pct(profit, rate) if not pd.isna(rate) else ("N/A" if pd.isna(profit) else f"{fmt_currency(profit)} (N/A)")
+        help_text = html.escape(reason) if reason else f"Net capital {fmt_currency(summary.get('net_invested_capital'))} · includes cash interest"
+        render_kpi_card("Total Return incl. Dividends", value, help_text, tone)
     with d4:
         render_kpi_card("Estimated Annual Dividend", fmt_currency_with_pct(summary["estimated_annual_dividend"], summary.get("estimated_dividend_yield"), signed=False), "Estimated, not guaranteed", "blue")
 
@@ -3695,6 +3899,9 @@ def render_overview(holdings: pd.DataFrame, realized_df: pd.DataFrame, dividends
         render_kpi_card("Cash Weight", fmt_pct(summary.get("cash_weight_pct"), signed=False), "Cash / total account value", "blue")
     with e4:
         render_kpi_card("Est. Annual Cash Interest", fmt_currency_with_pct(summary.get("estimated_annual_cash_interest", 0.0), summary.get("estimated_cash_yield"), signed=False), "Cash balance × annual yield", "blue")
+
+    active_tickers = holdings.loc[holdings["Holding Status"] == "Active", "Ticker"].unique() if not holdings.empty else []
+    render_market_session_quotes(market_quotes or {}, active_tickers)
 
     tax_perf = tax_bucket_performance_table(holdings, cash_table)
     tax_account_perf = tax_bucket_account_performance_table(holdings, cash_table)
@@ -3923,6 +4130,8 @@ def render_price_tab(transactions: pd.DataFrame, holdings: pd.DataFrame, online_
         st.info("No tickers available.")
         return
     selected = st.selectbox("Selected Ticker", tickers)
+    render_market_session_quotes({selected: online_data.get(selected, {}).get("price", {})}, [])
+    st.caption("Historical trend below uses daily regular-session closes; live session observations are shown above.")
     st.plotly_chart(make_price_chart(selected, online_data, transactions, holdings), use_container_width=True, key="price_selected_chart")
     st.plotly_chart(make_normalized_chart(tickers, online_data, benchmark), use_container_width=True, key="price_normalized_chart")
     st.plotly_chart(make_drawdown_chart(tickers, online_data), use_container_width=True, key="price_drawdown_chart")
@@ -4148,7 +4357,7 @@ def render_data_manager(accounts_clean: pd.DataFrame, tx_clean: pd.DataFrame, di
 
     st.markdown("---")
     st.markdown("### Cash Events Manager")
-    st.caption("Use INITIAL_BALANCE once per account as the current SPAXX/cash baseline. BUY/SELL and dividends after that date are reflected automatically.")
+    st.caption("Use INITIAL_BALANCE as the end-of-day cash baseline. For Total Return, add NET_INVESTED_CAPITAL=amount (confirmed lifetime net deposits through that date) or CAPITAL_HISTORY_COMPLETE (complete reconciled funding history) to its existing note. Later funding is calculated automatically.")
     st.code("date,account_id,event_type,amount,cash_label,annual_yield,note", language="text")
     cash_base = cash_clean[CASH_COLUMNS].copy() if cash_clean is not None and not cash_clean.empty else pd.DataFrame(columns=CASH_COLUMNS)
     edited_cash = st.data_editor(
@@ -4258,9 +4467,12 @@ def main() -> None:
     # Apply filters after validation. Unknown-account rows are retained but metadata becomes Unmapped.
     tx_valid = tx_clean.loc[tx_valid_mask].copy() if not tx_valid_mask.empty else pd.DataFrame(columns=TX_COLUMNS)
     div_valid = div_clean.loc[div_valid_mask].copy() if not div_valid_mask.empty else pd.DataFrame(columns=DIV_COLUMNS)
+    tx_valid = _through_date(tx_valid, "transaction_date", TODAY)
+    div_valid = _through_date(div_valid, "payment_date", TODAY)
     filtered_tx = filter_frame_by_controls(tx_valid, controls)
     filtered_div = filtered_dividends(div_valid, controls)
     cash_valid = cash_clean.loc[cash_valid_mask].copy() if not cash_valid_mask.empty else pd.DataFrame(columns=CASH_COLUMNS)
+    cash_valid = _through_date(cash_valid, "date", TODAY)
     cash_controls = dict(controls)
     cash_controls["tickers"] = []
     filtered_tx_for_cash = filter_frame_by_controls(tx_valid, cash_controls)
@@ -4277,17 +4489,24 @@ def main() -> None:
         filtered_accounts = filtered_accounts[filtered_accounts["account_id"].astype(str).isin(controls["account_ids"])]
 
     tickers = sorted(filtered_tx["ticker"].dropna().astype(str).unique().tolist()) if not filtered_tx.empty else []
+    rules, alert_quality = normalize_price_alerts(st.session_state.price_alerts_df)
+    batch_tickers = set(tickers)
+    if controls["benchmark"] and controls["benchmark"] != "None":
+        batch_tickers.add(controls["benchmark"])
+    if controls["auto_refresh_running"] and not rules.empty:
+        batch_tickers.update(rules.loc[rules["enabled"], "ticker"])
     with st.spinner("Refreshing online market data..."):
-        online_data, online_quality = fetch_all_online_data(tickers, controls["period"], controls["benchmark"])
+        overnight_batch = fetch_overnight_batch(tuple(sorted(batch_tickers))) if session_at(datetime.now(ET)) == "OVERNIGHT" else None
+        online_data, online_quality = fetch_all_online_data(tickers, controls["period"], controls["benchmark"], overnight_batch)
         if st.session_state.last_online_refresh == "Not refreshed in this session":
             st.session_state.last_online_refresh = now_et_str()
 
     # Alert tickers are independent of portfolio positions and sidebar ticker filters.
-    rules, alert_quality = normalize_price_alerts(st.session_state.price_alerts_df)
     st.session_state._price_alert_rules = rules
     st.session_state._price_alert_monitor_enabled = bool(controls["auto_refresh_running"])
+    alert_quotes = {}
     if controls["auto_refresh_running"] and not rules.empty:
-        alert_quotes = collect_alert_quotes(rules, online_data)
+        alert_quotes = collect_alert_quotes(rules, online_data, overnight_batch)
         statuses, latches, new_events = evaluate_price_alerts(
             rules, alert_quotes,
             st.session_state.get("price_alert_latches", {}),
@@ -4306,6 +4525,25 @@ def main() -> None:
     tx_detail, realized_df, holdings, dividend_analysis, summary = build_portfolio_tables(filtered_tx, filtered_div, filtered_accounts, online_data, controls["dividend_mode"])
     cash_table = build_cash_table(filtered_cash, filtered_tx_for_cash, filtered_div_for_cash, filtered_accounts, holdings)
     summary = apply_cash_summary(summary, cash_table)
+    # Ticker-filtered holdings and whole-account cash cannot form an account return.
+    full_tickers = set(filtered_tx_for_cash["ticker"].astype(str)) | set(filtered_div_for_cash["ticker"].astype(str))
+    shown_tickers = set(filtered_tx["ticker"].astype(str)) | set(filtered_div["ticker"].astype(str))
+    # Default sidebar selects every transaction ticker; dividends-only tickers must
+    # also be included for the full-account calculation, not treated as a subset.
+    tx_tickers = set(tx_clean["ticker"].dropna().astype(str))
+    selected_tickers = set(controls.get("tickers") or [])
+    ticker_subset = bool(selected_tickers and not tx_tickers.issubset(selected_tickers) and full_tickers != shown_tickers)
+    ledger_errors = any(q is not None and not q.empty and (
+        q["Severity"].astype(str).str.lower().eq("error") | q["Column"].astype(str).str.lower().str.contains("duplicate", regex=False)
+    ).any() for q in (account_quality, tx_quality, div_quality, cash_quality))
+    summary = apply_simple_cumulative_return(
+        summary, filtered_cash, filtered_tx_for_cash, filtered_div_for_cash,
+        filtered_accounts, holdings, cash_table, online_data,
+        ticker_subset=ticker_subset, ledger_errors=ledger_errors,
+    )
+    active_tickers = set(holdings.loc[holdings["Holding Status"] == "Active", "Ticker"]) if not holdings.empty else set()
+    market_quotes = {t: online_data[t]["price"] for t in active_tickers if t in online_data}
+    market_quotes.update(alert_quotes)
     upcoming = build_upcoming_dividends(holdings, dividend_analysis, days=90)
 
     quality_frames = [q for q in [account_quality, tx_quality, div_quality, cash_quality, online_quality, alert_quality] if q is not None and not q.empty]
@@ -4315,7 +4553,7 @@ def main() -> None:
 
     tabs = st.tabs(["Overview", "Accounts", "Holdings", "Realized P/L", "Dividend", "Price Trend", "Data Manager"])
     with tabs[0]:
-        render_overview(holdings, realized_df, filtered_div, upcoming, summary, controls["concentration_threshold"], cash_table)
+        render_overview(holdings, realized_df, filtered_div, upcoming, summary, controls["concentration_threshold"], cash_table, market_quotes)
     with tabs[1]:
         render_accounts_tab(holdings, filtered_accounts, filtered_div)
     with tabs[2]:

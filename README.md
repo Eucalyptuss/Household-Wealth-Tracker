@@ -1,19 +1,59 @@
 # Household Wealth Tracker
 
-Version: v1.0.22
+Version: v1.0.34
 
 # Household Wealth Tracker
 
-**Code Version:** 1.0.22
+**Code Version:** 1.0.34
 
 **Creator:** Eucalyptuss  
-**Code Version:** 1.0.22
+**Code Version:** 1.0.34
 
 Household Wealth Tracker is a Streamlit-based household investment dashboard for managing household investment holdings across multiple owners, retirement accounts, and taxable brokerage accounts. It supports account master data, BUY/SELL transaction tracking, FIFO realized P/L, active and closed position handling, actual dividend cash-flow tracking, estimated dividend forecasting, and household-level exposure analysis.
 
 > This project is not investment, tax, or financial advice. Online market and dividend data may be delayed, incomplete, or inaccurate. Always verify all data with your broker, official fund documents, and qualified professionals when needed.
 
 ---
+
+
+## v1.0.34 — Overnight indicative quotes and batch retrieval
+
+This section supersedes the v1.0.33 overnight selection and alert policy.
+
+- Recognize timestamped Yahoo overnight fields, PREPRE/POSTPOST postMarket and extendedMarket aliases, and positive-volume overnight one-minute bars. A market state without a matching price timestamp is not evidence of an overnight price. Yahoo overnight field availability is not guaranteed.
+- For overnight sessions, batch the Alpaca latest quotes and latest trades endpoints (up to 100 symbols per chunk, two requests per chunk). Holdings, benchmark and enabled alert-only symbols share the batch. Yahoo remains the first valuation source when a recent overnight observation is available.
+- With the free overnight feed, the midpoint of a valid bid and ask is an **indicative valuation estimate**, not an executed trade. Prefer a recent Yahoo night observation, then a recent BOATS trade if entitled, then a valid midpoint, then the delayed indicative trade; otherwise use the explicitly identified last observation. A more recent existing observation is not overwritten by an older candidate.
+- Midpoint requires a positive non-crossed bid/ask, positive sizes if supplied, spread no greater than 2%, matching overnight window and quote age no greater than five minutes. Yahoo night observations and BOATS trades have a five-minute maximum age; delayed indicative trades have a 35-minute maximum age. These are admission windows, not data latency guarantees.
+- Indicative midpoint and delayed indicative trade can value holdings, but cannot trigger or rearm target price alerts. The table separates fresh-session coverage from alert eligibility, and displays price type, observation age, bid/ask/mid, spread and indicative/actual trade details when available. The optional Alpaca detail fields appear when Yahoo lacks a fresh night observation.
+- Set private Streamlit Secrets (or environment variables) APCA_API_KEY_ID, APCA_API_SECRET_KEY and HWT_ALPACA_OVERNIGHT_FEED = "overnight". Use "boats" only with appropriate entitlement. No subscription is purchased by the app. Keep credentials out of Git; use the market data in a private dashboard under the provider's data terms. Without keys and without a usable Yahoo night quote the app still shows a fallback, not fabricated live data.
+- No existing CSV, FIFO, cash accounting, net-capital return formula or dependencies changed. Daily history remains regular-session history.
+- Offline validation: `python tests/test_market_sessions.py` (13 tests passed), Python compilation, and local regression harness for donuts, target alerts, watchlist and simple cumulative return passed. The exact implementation/test blobs were compared to tested files. Live authenticated Alpaca, live Yahoo and deployed Streamlit browser validation are not yet available.
+
+Official Alpaca docs: https://docs.alpaca.markets/us/docs/245-trading-for-trading-api ; https://docs.alpaca.markets/us/reference/stocklatestquotes-1 ; https://docs.alpaca.markets/us/reference/stocklatesttrades-1 . Yahoo alias behavior is documented as an observed, not guaranteed, API behavior in https://github.com/gadicc/yahoo-finance2/issues/993 .
+
+## v1.0.33 — US market session prices
+
+- Overview and Price Trend show Market Session Prices: PRE, REGULAR, AFTER and OVERNIGHT observations, price, change, reference price, ET quote time, source and status.
+- The default valuation uses a recent observation for the expected session when available; otherwise it uses the latest available observation, explicitly marked as fallback. Quote times are not refresh times. Missing reference prices produce N/A changes.
+- Current Value, unrealized P/L, Bucket Performance, allocation and the v1.0.32 net-invested-capital return use the same selected valuation price. FIFO, cash and CSV schemas are unchanged.
+- Changes use the preceding regular-session close/reference when available, not the previous extended-hours quote. Historical daily Price Trend/benchmark charts retain their regular-session closes.
+- Yahoo Finance uses timestamped quote fields and 1-minute intraday history with prepost=True and auto_adjust=False. Overnight Yahoo fields are optional; they are not assumed to exist. Nominal ET windows are not proof that a venue is open, and holiday, early-close, maintenance, venue-specific hours and illiquid-symbol data can be incomplete.
+- Target Price Alerts reuse the selected session quote (including alert-only symbols). Stale, untimestamped, invalid, non-USD or mismatched-session observations cannot trigger or rearm an alert. Recent observations can still be delayed: Yahoo up to a 25-minute admission window; BOATS 20 minutes; Alpaca derived overnight 35 minutes. These are maximum age checks, not service-level guarantees.
+- Auto Refresh remains off at first load and defaults to 60 seconds. Automatic polls clear only the current-price cache; manual Refresh Online Data still clears all caches.
+
+### Optional overnight data provider
+
+For symbols without a valid Yahoo overnight observation, configure Alpaca Market Data API credentials in **private Streamlit Secrets** (or environment variables). No new package or CSV is required. Never put credentials into Git, CSV or source code.
+
+    APCA_API_KEY_ID = "your_key"
+    APCA_API_SECRET_KEY = "your_secret"
+    HWT_ALPACA_OVERNIGHT_FEED = "overnight"
+
+The default derived overnight feed can be indicative and 15 minutes delayed. Set the feed to "boats" only if the account has the corresponding data entitlement. The app calls the read-only latest-trades endpoint; it never places orders. Without valid credentials or a recent overnight trade, the Night column may be N/A and the previous observed price remains visibly labeled as fallback. During other sessions the optional Alpaca night feed is not polled; a night observation may therefore be absent from the table.
+
+Documentation: https://docs.alpaca.markets/us/docs/245-trading-for-trading-api ; https://docs.alpaca.markets/us/reference/stocklatesttrades-1 ; https://ranaroussi.github.io/yfinance/reference/yfinance.price_history.html .
+
+Offline tests: `python tests/test_market_sessions.py`. The 9 session tests, Python compilation, and local v1.0.32 regression harness for donuts, target alerts, cash and simple cumulative return passed with mocked providers. Live Yahoo/Alpaca and browser/deployment verification were not performed in this environment.
 
 ## Version 1.0.22 Cash Events and SPAXX Interest Update
 
